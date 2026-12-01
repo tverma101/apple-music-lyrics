@@ -1,3 +1,4 @@
+import CRustBackend
 import Foundation
 
 /// Reads the catalog responses already downloaded by Music.app. This provider
@@ -9,7 +10,6 @@ final class AppleMusicCacheLyricsProvider: @unchecked Sendable {
     private let preferredLanguages: [String]
     private let maximumCandidates = 160
     private let logger = DiagnosticLogger.shared
-    private let metadataMatcher = TrackMetadataMatcher()
 
     init(
         fileManager: FileManager = .default,
@@ -32,6 +32,7 @@ final class AppleMusicCacheLyricsProvider: @unchecked Sendable {
         var songsExamined = 0
         var decodeFailures = 0
 
+        let metadataMatcher = TrackMetadataMatcher(track: track)
         let candidates = candidates()
         logger.info(
             "Lyrics lookup started; track=\(track.displayName); duration=\(Int(track.duration.rounded())); "
@@ -51,7 +52,7 @@ final class AppleMusicCacheLyricsProvider: @unchecked Sendable {
             for song in response.data {
                 songsExamined += 1
                 guard song.relationships?.syllableLyrics?.data.first?.attributes.ttmlLocalizations != nil,
-                      let match = metadataMatcher.match(song.attributes, to: track) else {
+                      let match = metadataMatcher.match(song.attributes) else {
                     continue
                 }
                 if best == nil || match.score > best!.match.score {
@@ -156,64 +157,22 @@ final class AppleMusicCacheLyricsProvider: @unchecked Sendable {
     }
 
     private func indexedCandidates() -> [CacheCandidate] {
-        guard fileManager.isReadableFile(atPath: databaseURL.path),
-              fileManager.isExecutableFile(atPath: "/usr/bin/sqlite3") else {
-            logger.warning(
-                "Cache database or sqlite3 is unavailable; databaseReadable="
-                    + "\(fileManager.isReadableFile(atPath: databaseURL.path))"
-            )
+        guard fileManager.isReadableFile(atPath: databaseURL.path) else {
+            logger.warning("Cache database is unavailable")
             return []
         }
 
-        let query = """
-        SELECT d.isDataOnFS || char(9) || hex(d.receiver_data)
-        FROM cfurl_cache_response r
-        JOIN cfurl_cache_receiver_data d USING(entry_ID)
-        WHERE r.request_key LIKE '%syllable-lyrics%'
-        ORDER BY r.time_stamp DESC
-        LIMIT \(maximumCandidates);
-        """
-
-        let process = Process()
-        let output = Pipe()
-        let errorOutput = Pipe()
-        process.executableURL = URL(fileURLWithPath: "/usr/bin/sqlite3")
-        process.arguments = ["-readonly", databaseURL.path, query]
-        process.standardOutput = output
-        process.standardError = errorOutput
-
         do {
-            try process.run()
-            let data = output.fileHandleForReading.readDataToEndOfFile()
-            let errorData = errorOutput.fileHandleForReading.readDataToEndOfFile()
-            process.waitUntilExit()
-            guard process.terminationStatus == 0 else {
-                let message = String(data: errorData, encoding: .utf8)?
-                    .trimmingCharacters(in: .whitespacesAndNewlines) ?? "unknown sqlite3 error"
-                logger.error("Cache database query failed (\(process.terminationStatus)): \(message)")
-                return []
-            }
-            guard let raw = String(data: data, encoding: .utf8) else {
-                logger.error("Cache database query returned non-UTF-8 index output")
-                return []
-            }
-            return raw.components(separatedBy: .newlines).compactMap { row in
-                let fields = row.split(separator: "\t", maxSplits: 1).map(String.init)
-                guard fields.count == 2, let payload = Data(hexEncoded: fields[1]) else {
-                    return nil
-                }
-                if fields[0] == "1",
-                   let name = String(data: payload, encoding: .utf8),
-                   let url = cacheFileURL(named: name) {
+            return try RustLyricsBackend.cacheRows(at: databaseURL, limit: UInt32(maximumCandidates)).compactMap { row in
+                if row.isFile {
+                    guard let name = String(data: row.payload, encoding: .utf8),
+                          let url = cacheFileURL(named: name) else { return nil }
                     return .file(url)
                 }
-                if fields[0] == "0" {
-                    return .inline(payload)
-                }
-                return nil
+                return .inline(row.payload)
             }
         } catch {
-            logger.error("Unable to run cache database query: \(error.localizedDescription)")
+            logger.error("Cache database query failed: \(error.localizedDescription)")
             return []
         }
     }
@@ -234,7 +193,7 @@ final class AppleMusicCacheLyricsProvider: @unchecked Sendable {
         case .ttml(let raw):
             let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
             if trimmed.hasPrefix("<") {
-                let locale = TTMLLanguageDetector.language(in: trimmed)
+                let locale = RustLyricsBackend.ttmlLanguage(trimmed)
                 let normalized = locale.map {
                     LyricsLocaleMatcher.normalizeChineseScript(
                         in: trimmed,
@@ -332,8 +291,19 @@ private struct TrackMetadataMatch {
 }
 
 private struct TrackMetadataMatcher {
-    func match(_ song: CatalogSongAttributes, to track: TrackInfo) -> TrackMetadataMatch? {
-        let wantedTitle = ComparableMetadataText(track.title)
+    let track: TrackInfo
+    let wantedTitle: ComparableMetadataText
+    let wantedArtist: ComparableMetadataText
+    let wantedAlbum: ComparableMetadataText
+
+    init(track: TrackInfo) {
+        self.track = track
+        wantedTitle = ComparableMetadataText(track.title)
+        wantedArtist = ComparableMetadataText(track.artist)
+        wantedAlbum = ComparableMetadataText(track.album)
+    }
+
+    func match(_ song: CatalogSongAttributes) -> TrackMetadataMatch? {
         let candidateTitle = ComparableMetadataText(song.name)
         let titleMatch = wantedTitle.match(candidateTitle)
         guard titleMatch != .none else { return nil }
@@ -346,50 +316,19 @@ private struct TrackMetadataMatcher {
         }()
         if let durationDifference, durationDifference > 12 { return nil }
 
-        let wantedArtist = ComparableMetadataText(track.artist)
         let candidateArtist = ComparableMetadataText(song.artistName)
         let artistMatch = wantedArtist.match(candidateArtist)
         let artistMissing = wantedArtist.isEmpty || candidateArtist.isEmpty
         let localizedArtist = wantedArtist.usesDifferentWritingSystem(from: candidateArtist)
         let artistIsTrusted = artistMatch.isStrongIdentity
 
-        let wantedAlbum = ComparableMetadataText(track.album)
         let candidateAlbum = ComparableMetadataText(song.albumName ?? "")
         let albumMatch = wantedAlbum.match(candidateAlbum)
-        let albumIsTrusted = albumMatch.isStrongIdentity
-
-        let durationIsTight = durationDifference.map { $0 <= 2 } == true
-        let durationIsNear = durationDifference.map { $0 <= 5 } == true
-        let accepted: Bool
-        switch titleMatch {
-        case .exact, .canonical:
-            accepted = artistIsTrusted
-                || (durationIsTight && (localizedArtist || artistMissing || albumIsTrusted))
-        case .transliterated:
-            accepted = durationIsTight && (artistIsTrusted || albumIsTrusted)
-        case .contained:
-            accepted = durationIsNear && artistIsTrusted
-        case .none:
-            accepted = false
-        }
-        guard accepted else { return nil }
-
-        var score = titleMatch.titleScore
-        if artistIsTrusted {
-            score += artistMatch.identityScore
-        } else if localizedArtist {
-            score += 10
-        } else if !artistMissing {
-            score -= 40
-        }
-        if albumIsTrusted {
-            score += albumMatch.albumScore
-        }
-        if let durationDifference {
-            if durationDifference <= 2 { score += 40 }
-            else if durationDifference <= 5 { score += 25 }
-            else { score += 5 }
-        }
+        let score = aml_catalog_score(
+            titleMatch.rawValue, artistMatch.rawValue, albumMatch.rawValue,
+            durationDifference ?? .nan, artistMissing, localizedArtist
+        )
+        guard score > 0 else { return nil }
 
         let durationEvidence = durationDifference.map {
             String(format: "%.1fs", $0)
@@ -398,19 +337,19 @@ private struct TrackMetadataMatcher {
             ? artistMatch.label
             : (localizedArtist ? "localized-writing-system" : "missing")
         return TrackMetadataMatch(
-            score: score,
+            score: Int(score),
             evidence: "title=\(titleMatch.label); artist=\(artistEvidence); "
                 + "album=\(albumMatch.label); durationDelta=\(durationEvidence)"
         )
     }
 }
 
-private enum MetadataTextMatch: Equatable {
-    case exact
-    case canonical
-    case transliterated
-    case contained
-    case none
+private enum MetadataTextMatch: UInt32 {
+    case none = 0
+    case exact = 1
+    case canonical = 2
+    case transliterated = 3
+    case contained = 4
 
     var label: String {
         switch self {
@@ -426,36 +365,6 @@ private enum MetadataTextMatch: Equatable {
         switch self {
         case .exact, .canonical, .transliterated: return true
         case .contained, .none: return false
-        }
-    }
-
-    var titleScore: Int {
-        switch self {
-        case .exact: return 100
-        case .canonical: return 95
-        case .transliterated: return 80
-        case .contained: return 45
-        case .none: return 0
-        }
-    }
-
-    var identityScore: Int {
-        switch self {
-        case .exact: return 45
-        case .canonical: return 42
-        case .transliterated: return 35
-        case .contained: return 20
-        case .none: return 0
-        }
-    }
-
-    var albumScore: Int {
-        switch self {
-        case .exact: return 20
-        case .canonical: return 18
-        case .transliterated: return 12
-        case .contained: return 6
-        case .none: return 0
         }
     }
 }
@@ -641,35 +550,6 @@ private enum LyricsLocaleMatcher {
     }
 }
 
-private enum TTMLLanguageDetector {
-    static func language(in ttml: String) -> String? {
-        guard let data = ttml.data(using: .utf8) else { return nil }
-        let delegate = RootElementDelegate()
-        let parser = XMLParser(data: data)
-        parser.delegate = delegate
-        parser.shouldResolveExternalEntities = false
-        _ = parser.parse()
-        return delegate.language
-    }
-
-    private final class RootElementDelegate: NSObject, XMLParserDelegate {
-        var language: String?
-        private var foundRoot = false
-
-        func parser(
-            _ parser: XMLParser,
-            didStartElement elementName: String,
-            namespaceURI: String?,
-            qualifiedName qName: String?,
-            attributes attributeDict: [String: String] = [:]
-        ) {
-            guard !foundRoot else { return }
-            foundRoot = true
-            language = attributeDict["xml:lang"] ?? attributeDict["lang"]
-        }
-    }
-}
-
 private struct LocalizedTTMLAlternative {
     let locale: String
     let ttml: String
@@ -696,22 +576,6 @@ private enum CacheCandidate {
         case .inline(let data):
             return data
         }
-    }
-}
-
-private extension Data {
-    init?(hexEncoded value: String) {
-        guard value.count.isMultiple(of: 2) else { return nil }
-        var bytes: [UInt8] = []
-        bytes.reserveCapacity(value.count / 2)
-        var index = value.startIndex
-        while index < value.endIndex {
-            let end = value.index(index, offsetBy: 2)
-            guard let byte = UInt8(value[index..<end], radix: 16) else { return nil }
-            bytes.append(byte)
-            index = end
-        }
-        self.init(bytes)
     }
 }
 

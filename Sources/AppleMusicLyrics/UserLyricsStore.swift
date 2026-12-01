@@ -256,68 +256,15 @@ final class UserLyricsStore: @unchecked Sendable {
     /// more words, may differ by about one word in five in total ("le
     /// jackpot" / "the jackpot", "j'me" / "je me"). Nil when no cover fits.
     static func composedTranslation(of tokens: [String], from segments: [(tokens: [String], translation: String)]) -> String? {
-        let count = tokens.count
-        guard count >= 2, !segments.isEmpty else { return nil }
-        let budget = count >= 5 ? count / 5 : 0
-        // best[i]: cheapest cover of tokens[i...] as (edits, rows, row, end).
-        var best = [(edits: Int, rows: Int, segment: Int, end: Int)?](repeating: nil, count: count + 1)
-        best[count] = (0, 0, -1, count)
-        for start in stride(from: count - 1, through: 0, by: -1) {
-            for (index, segment) in segments.enumerated() {
-                let length = segment.tokens.count
-                let lower = max(start + 1, start + length - budget)
-                let upper = min(count, start + length + budget)
-                guard lower <= upper else { continue }
-                for end in lower...upper {
-                    guard let rest = best[end], rest.edits <= budget else { continue }
-                    let limit = budget - rest.edits
-                    guard let edits = tokenDistance(tokens[start..<end], segment.tokens, limit: limit) else { continue }
-                    let candidate = (edits: edits + rest.edits, rows: rest.rows + 1, segment: index, end: end)
-                    if let current = best[start],
-                       (current.edits, current.rows) <= (candidate.edits, candidate.rows) { continue }
-                    best[start] = candidate
-                }
-            }
-        }
-        guard let first = best[0], first.edits <= budget else { return nil }
-        var parts: [String] = []
-        var position = 0
-        while position < count, let step = best[position] {
-            parts.append(segments[step.segment].translation)
-            position = step.end
-        }
-        var result = parts[0]
+        guard tokens.count >= 2, !segments.isEmpty else { return nil }
+        let cover = RustLyricsBackend.translationCover(tokens: tokens, rows: segments.map(\.tokens))
+        let parts = cover.map { segments[$0].translation }
+        guard var result = parts.first else { return nil }
         for part in parts.dropFirst() {
             if let last = result.last, !".,;:!?…—-".contains(last) { result += "," }
             result += " " + continuation(part)
         }
         return result
-    }
-
-    /// Word-level edit distance, or nil once it exceeds `limit`. An elided
-    /// word matches its full form ("j" / "je", "c" / "ce").
-    static func tokenDistance(_ a: ArraySlice<String>, _ b: [String], limit: Int) -> Int? {
-        let a = Array(a)
-        guard !a.isEmpty, !b.isEmpty, abs(a.count - b.count) <= limit else { return nil }
-        func same(_ x: String, _ y: String) -> Bool {
-            if x == y { return true }
-            let (short, long) = x.count < y.count ? (x, y) : (y, x)
-            return short.count == 1 && long.count <= 3 && long.hasPrefix(short)
-        }
-        var previous = Array(0...b.count)
-        for i in 1...a.count {
-            var current = [i] + Array(repeating: 0, count: b.count)
-            var rowMin = i
-            for j in stride(from: 1, through: b.count, by: 1) {
-                let substitution = previous[j - 1] + (same(a[i - 1], b[j - 1]) ? 0 : 1)
-                current[j] = min(substitution, previous[j] + 1, current[j - 1] + 1)
-                rowMin = min(rowMin, current[j])
-            }
-            if rowMin > limit { return nil }
-            previous = current
-        }
-        let distance = previous[b.count]
-        return distance <= limit ? distance : nil
     }
 
     /// Lowercases a continuation's capital ("That you're there" → "that
@@ -329,27 +276,7 @@ final class UserLyricsStore: @unchecked Sendable {
     }
 
     static func parseTranslations(_ text: String) -> [String: String] {
-        var result: [String: String] = [:]
-        for rawLine in text.components(separatedBy: .newlines) {
-            let trimmed = rawLine.trimmingCharacters(in: .whitespaces)
-            guard !trimmed.isEmpty, !trimmed.hasPrefix("#") else { continue }
-            let original: Substring
-            let translation: Substring
-            if let range = rawLine.range(of: " = ") {
-                original = rawLine[..<range.lowerBound]
-                translation = rawLine[range.upperBound...]
-            } else if let equals = rawLine.firstIndex(of: "=") {
-                original = rawLine[..<equals]
-                translation = rawLine[rawLine.index(after: equals)...]
-            } else {
-                continue
-            }
-            let key = normalizeKey(String(original))
-            let value = translation.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !key.isEmpty, !value.isEmpty else { continue }
-            result[key] = value
-        }
-        return result
+        RustLyricsBackend.parseTranslationRows(text)
     }
 
     private static func readText(_ url: URL) -> String? {

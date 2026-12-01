@@ -1,0 +1,5 @@
+module CRustBackend [system] {
+    header "include/CRustBackend.h"
+    link "sqlite3"
+    export *
+}
