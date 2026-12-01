@@ -2,8 +2,7 @@ import AppKit
 import SwiftUI
 
 /// Owns the full-screen lyrics window. The app normally runs as a menu bar
-/// accessory; while this window is open it becomes a regular app so it can
-/// take a full-screen Space and appear in Command-Tab.
+/// accessory. It becomes a regular app when opening a native full-screen Space.
 @MainActor
 final class ImmersiveLyricsWindowController: NSObject, NSWindowDelegate {
     let model = ImmersiveLyricsModel()
@@ -11,44 +10,63 @@ final class ImmersiveLyricsWindowController: NSObject, NSWindowDelegate {
     private var window: NSWindow?
     private var eventMonitor: Any?
     private var closeAfterExitingFullScreen = false
+    private var enteringFullScreen = false
 
     var isVisible: Bool { window?.isVisible == true }
 
     override init() {
         super.init()
         model.onClose = { [weak self] in self?.hide() }
+        model.onChromeHidden = { [weak self] in
+            guard let window = self?.window, NSApp.isActive, window.isKeyWindow,
+                  let contentView = window.contentView,
+                  contentView.bounds.contains(contentView.convert(window.mouseLocationOutsideOfEventStream, from: nil)) else {
+                return
+            }
+            NSCursor.setHiddenUntilMouseMoves(true)
+        }
     }
 
     func toggle() {
-        isVisible ? hide() : show()
+        isVisible && model.isActive ? hide() : show()
     }
 
     func show() {
         let window = self.window ?? makeWindow()
         self.window = window
+        if window.isVisible, model.isActive { return }
         model.activate()
         installEventMonitor()
 
-        NSApp.setActivationPolicy(.regular)
-        NSApp.activate(ignoringOtherApps: true)
-        if !window.isVisible {
-            if let screen = Self.preferredScreen() {
-                window.setFrame(screen.visibleFrame.insetBy(dx: screen.visibleFrame.width * 0.08, dy: screen.visibleFrame.height * 0.08), display: false)
-            }
-            window.alphaValue = 0
-            window.makeKeyAndOrderFront(nil)
-            NSAnimationContext.runAnimationGroup { context in
-                context.duration = 0.2
-                window.animator().alphaValue = 1
-            }
-            if AppPreferences.immersiveOpensFullScreen,
-               !window.styleMask.contains(.fullScreen) {
-                DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) {
-                    window.toggleFullScreen(nil)
+        // A show during dismissal keeps the existing window in place.
+        window.alphaValue = 1
+        if window.isMiniaturized {
+            window.deminiaturize(nil)
+            return
+        }
+        guard !window.isVisible else { return }
+        if let screen = Self.preferredScreen() {
+            window.setFrame(screen.visibleFrame.insetBy(dx: screen.visibleFrame.width * 0.08, dy: screen.visibleFrame.height * 0.08), display: false)
+        }
+
+        if AppPreferences.immersiveOpensFullScreen {
+            // Entering a native full-screen Space is an explicit foreground action.
+            NSApp.setActivationPolicy(.regular)
+            if !NSApp.isActive {
+                if #available(macOS 14, *) {
+                    NSApp.activate()
+                } else {
+                    NSApp.activate(ignoringOtherApps: true)
                 }
             }
-        } else {
             window.makeKeyAndOrderFront(nil)
+            DispatchQueue.main.async { [weak self, weak window] in
+                guard let self, let window, self.window === window,
+                      self.model.isActive, window.isVisible, !window.styleMask.contains(.fullScreen) else { return }
+                window.toggleFullScreen(nil)
+            }
+        } else {
+            window.orderFrontRegardless()
         }
     }
 
@@ -77,7 +95,11 @@ final class ImmersiveLyricsWindowController: NSObject, NSWindowDelegate {
     }
 
     func hide() {
-        guard let window, window.isVisible else { return }
+        guard let window, window.isVisible, model.isActive, !closeAfterExitingFullScreen else { return }
+        if enteringFullScreen {
+            closeAfterExitingFullScreen = true
+            return
+        }
         if window.styleMask.contains(.fullScreen) {
             closeAfterExitingFullScreen = true
             window.toggleFullScreen(nil)
@@ -101,7 +123,7 @@ final class ImmersiveLyricsWindowController: NSObject, NSWindowDelegate {
                     return
                 }
                 window.orderOut(nil)
-                NSApp.setActivationPolicy(.accessory)
+                if NSApp.activationPolicy() == .regular { NSApp.setActivationPolicy(.accessory) }
                 // Drop the window and its SwiftUI tree so a closed player
                 // costs no memory; show() builds a fresh one.
                 window.delegate = nil
@@ -143,6 +165,13 @@ final class ImmersiveLyricsWindowController: NSObject, NSWindowDelegate {
         guard eventMonitor == nil else { return }
         eventMonitor = NSEvent.addLocalMonitorForEvents(matching: [.scrollWheel, .keyDown]) { [weak self] event in
             guard let self, let window = self.window, event.window === window else { return event }
+            if self.model.isAirPlayPickerOpen {
+                if event.type == .keyDown, event.keyCode == 53 {
+                    self.model.isAirPlayPickerOpen = false
+                    return nil
+                }
+                return event
+            }
             switch event.type {
             case .scrollWheel:
                 let delta = event.hasPreciseScrollingDeltas ? event.scrollingDeltaY : event.scrollingDeltaY * 12
@@ -207,6 +236,7 @@ final class ImmersiveLyricsWindowController: NSObject, NSWindowDelegate {
     }
 
     func windowWillEnterFullScreen(_ notification: Notification) {
+        enteringFullScreen = true
         window?.hideStandardButtons()
     }
 
@@ -225,7 +255,21 @@ final class ImmersiveLyricsWindowController: NSObject, NSWindowDelegate {
     }
 
     func windowDidEnterFullScreen(_ notification: Notification) {
+        enteringFullScreen = false
         window?.hideStandardButtons()
-        model.pokeChrome()
+        if closeAfterExitingFullScreen {
+            window?.toggleFullScreen(nil)
+        } else {
+            model.pokeChrome()
+        }
+    }
+
+    func windowDidFailToEnterFullScreen(_ window: NSWindow) {
+        enteringFullScreen = false
+        if closeAfterExitingFullScreen { finishHiding(window) }
+    }
+
+    func windowDidFailToExitFullScreen(_ window: NSWindow) {
+        closeAfterExitingFullScreen = false
     }
 }

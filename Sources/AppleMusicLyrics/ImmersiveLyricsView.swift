@@ -108,7 +108,6 @@ struct ImmersiveLyricsRootView: View {
             GlassCapsule {
                 HStack(spacing: 10) {
                     AirPlayMenuButton(model: model)
-                        .frame(width: 22, height: 22)
                     Rectangle()
                         .fill(Color.white.opacity(0.18))
                         .frame(width: 1, height: 16)
@@ -525,18 +524,6 @@ private struct VolumeSlider: View {
         .frame(height: 30)
         .animation(.spring(response: 0.25, dampingFraction: 0.8), value: dragging)
     }
-}
-
-/// Music's AirPlay picker. The system route picker would only move this
-/// app's own audio, so the menu lists Music's outputs and switches Music.
-private struct AirPlayMenuButton: NSViewRepresentable {
-    let model: ImmersiveLyricsModel
-
-    func makeNSView(context: Context) -> AirPlayMenuButtonView {
-        AirPlayMenuButtonView(model: model)
-    }
-
-    func updateNSView(_ nsView: AirPlayMenuButtonView, context: Context) {}
 }
 
 // MARK: - Translation editor

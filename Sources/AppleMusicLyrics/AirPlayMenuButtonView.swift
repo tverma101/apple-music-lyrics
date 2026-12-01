@@ -1,116 +1,199 @@
-import AppKit
+import SwiftUI
 
-/// The AirPlay button in the full-screen player. A click asks Music for its
-/// outputs and shows them as a menu; choosing one toggles it, the way Music's
-/// own AirPlay menu works (several outputs can play at once, at least one
-/// stays on). The icon turns blue while Music plays to something other than
-/// this Mac.
-@MainActor
-final class AirPlayMenuButtonView: NSButton {
-    private unowned let model: ImmersiveLyricsModel
-    private var devices: [MusicAirPlayDevice] = []
-    private var loading = false
+/// Controls the outputs owned by Music, whose audio does not play in this app.
+struct AirPlayMenuButton: View {
+    @ObservedObject var model: ImmersiveLyricsModel
 
-    init(model: ImmersiveLyricsModel) {
-        self.model = model
-        super.init(frame: NSRect(x: 0, y: 0, width: 22, height: 22))
-        isBordered = false
-        bezelStyle = .regularSquare
-        imagePosition = .imageOnly
-        let configuration = NSImage.SymbolConfiguration(pointSize: 14, weight: .semibold)
-        image = NSImage(systemSymbolName: "airplayaudio", accessibilityDescription: "AirPlay")?
-            .withSymbolConfiguration(configuration)
-        toolTip = "AirPlay"
-        setAccessibilityLabel("AirPlay")
-        target = self
-        action = #selector(showMenu)
-        updateTint(active: false)
-        model.fetchAirPlayDevices { [weak self] devices in self?.apply(devices) }
-    }
+    @State private var devices: [MusicAirPlayDevice]?
+    @State private var errorMessage: String?
+    @State private var isUpdating = false
+    @State private var revision = 0
 
-    required init?(coder: NSCoder) { fatalError("init(coder:) is not supported") }
-
-    private func updateTint(active: Bool) {
-        contentTintColor = active ? .systemBlue : NSColor.white.withAlphaComponent(0.85)
-    }
-
-    private func apply(_ devices: [MusicAirPlayDevice]) {
-        self.devices = devices
-        updateTint(active: devices.contains { $0.selected && !$0.isComputer })
-    }
-
-    @objc private func showMenu() {
-        guard !loading else { return }
-        loading = true
-        model.fetchAirPlayDevices { [weak self] devices in
-            guard let self else { return }
-            self.loading = false
-            self.apply(devices)
-            self.popUp(self.makeMenu())
+    var body: some View {
+        let remoteOutput = devices?.contains { $0.selected && !$0.isComputer } == true
+        Button {
+            model.isAirPlayPickerOpen.toggle()
+        } label: {
+            Image(systemName: "airplayaudio")
+                .font(.system(size: 14, weight: .semibold))
+                .foregroundStyle(remoteOutput ? Color.accentColor : .white.opacity(0.85))
+                .frame(width: 28, height: 28)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .help("AirPlay")
+        .accessibilityLabel("AirPlay")
+        .accessibilityValue(remoteOutput ? "External output selected" : "")
+        .popover(isPresented: $model.isAirPlayPickerOpen, arrowEdge: .top) {
+            picker
+        }
+        .task(id: model.isAirPlayPickerOpen) {
+            let isOpen = model.isAirPlayPickerOpen
+            await refresh(maxAge: isOpen ? 0 : 10)
+            guard isOpen else { return }
+            while !Task.isCancelled {
+                do { try await Task.sleep(nanoseconds: 4_000_000_000) }
+                catch { return }
+                await refresh(maxAge: 0)
+            }
         }
     }
 
-    private func popUp(_ menu: NSMenu) {
-        menu.popUp(positioning: nil, at: NSPoint(x: 0, y: bounds.height + 6), in: self)
+    private var picker: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack {
+                Text("Playback Outputs")
+                    .font(.headline)
+                Spacer()
+                if isUpdating {
+                    ProgressView()
+                        .controlSize(.small)
+                        .accessibilityLabel("Updating outputs")
+                }
+            }
+
+            if let errorMessage {
+                Text(errorMessage)
+                    .font(.callout)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+
+            if let devices, !devices.isEmpty {
+                let selectedCount = devices.filter(\.selected).count
+                ViewThatFits(in: .vertical) {
+                    outputRows(devices, selectedCount: selectedCount)
+                    ScrollView {
+                        outputRows(devices, selectedCount: selectedCount)
+                    }
+                    .frame(height: 260)
+                }
+                .frame(maxHeight: 260)
+                .disabled(isUpdating)
+            } else if errorMessage == nil {
+                if devices == nil {
+                    ProgressView("Finding available outputs…")
+                        .controlSize(.small)
+                } else {
+                    Text("No audio outputs found.")
+                        .foregroundStyle(.secondary)
+                }
+            }
+
+            Divider()
+            Button("Open Music") {
+                model.isAirPlayPickerOpen = false
+                model.openMusic()
+            }
+            .controlSize(.small)
+        }
+        .padding(14)
+        .frame(width: 290, alignment: .leading)
     }
 
-    private func makeMenu() -> NSMenu {
-        let menu = NSMenu()
-        menu.autoenablesItems = false
-        menu.appearance = NSAppearance(named: .darkAqua)
-        let header = NSMenuItem(title: "AirPlay", action: nil, keyEquivalent: "")
-        header.isEnabled = false
-        menu.addItem(header)
-        if devices.isEmpty {
-            let empty = NSMenuItem(title: "Music isn’t open", action: nil, keyEquivalent: "")
-            empty.isEnabled = false
-            menu.addItem(empty)
-            return menu
-        }
-        for device in devices {
-            let item = NSMenuItem(title: Self.displayName(device), action: #selector(toggleDevice(_:)), keyEquivalent: "")
-            item.target = self
-            item.representedObject = device.name
-            item.state = device.selected ? .on : .off
-            item.isEnabled = device.available
-            item.image = NSImage(systemSymbolName: Self.symbol(for: device), accessibilityDescription: nil)
-            menu.addItem(item)
-        }
-        menu.addItem(.separator())
-        let open = NSMenuItem(title: "Open Music", action: #selector(openMusic), keyEquivalent: "")
-        open.target = self
-        menu.addItem(open)
-        return menu
-    }
-
-    @objc private func toggleDevice(_ sender: NSMenuItem) {
-        guard let name = sender.representedObject as? String else { return }
-        var selected = devices.filter(\.selected).map(\.name)
-        if let index = selected.firstIndex(of: name) {
-            guard selected.count > 1 else { return }
-            selected.remove(at: index)
-        } else {
-            selected.append(name)
-        }
-        model.setAirPlayDevices(named: selected) { [weak self] in
-            self?.model.fetchAirPlayDevices { devices in self?.apply(devices) }
+    private func outputRows(_ devices: [MusicAirPlayDevice], selectedCount: Int) -> some View {
+        VStack(spacing: 9) {
+            ForEach(devices) { device in
+                AirPlayOutputRow(
+                    device: device,
+                    canDeselect: selectedCount > 1,
+                    select: { selected in
+                        update { try await model.setAirPlayDeviceSelected(id: device.id, selected: selected) }
+                    },
+                    setVolume: { volume in
+                        update { try await model.setAirPlayDeviceVolume(id: device.id, volume: volume) }
+                    }
+                )
+            }
         }
     }
 
-    @objc private func openMusic() { model.openMusic() }
-
-    static func displayName(_ device: MusicAirPlayDevice) -> String {
-        // Music reports the Mac's own speakers under a placeholder name.
-        if device.isComputer { return Host.current().localizedName ?? "This Mac" }
-        return device.name
+    private func refresh(maxAge: TimeInterval) async {
+        guard !Task.isCancelled, !isUpdating else { return }
+        let requestedRevision = revision
+        do {
+            let fresh = try await model.fetchAirPlayDevices(maxAge: maxAge)
+            guard !Task.isCancelled, revision == requestedRevision else { return }
+            if devices != fresh { devices = fresh }
+            errorMessage = nil
+        } catch {
+            guard !Task.isCancelled, revision == requestedRevision else { return }
+            devices = nil
+            errorMessage = error is MusicExtrasService.AirPlayError
+                ? error.localizedDescription : "Couldn’t read Music’s outputs."
+        }
     }
 
-    static func symbol(for device: MusicAirPlayDevice) -> String {
+    private func update(_ operation: @escaping () async throws -> [MusicAirPlayDevice]) {
+        guard !isUpdating else { return }
+        isUpdating = true
+        revision &+= 1
+        errorMessage = nil
+        Task { @MainActor in
+            defer { isUpdating = false }
+            do {
+                devices = try await operation()
+            } catch {
+                errorMessage = "Music couldn’t apply the change."
+            }
+        }
+    }
+}
+
+private struct AirPlayOutputRow: View {
+    let device: MusicAirPlayDevice
+    let canDeselect: Bool
+    let select: (Bool) -> Void
+    let setVolume: (Int) -> Void
+    @State private var volumeWhileEditing: Double?
+
+    private static let computerName = Host.current().localizedName ?? "This Mac"
+    private var displayName: String { device.isComputer ? Self.computerName : device.name }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            Toggle(isOn: Binding(get: { device.selected }, set: select)) {
+                Label(displayName, systemImage: symbol)
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+            }
+            .toggleStyle(.checkbox)
+            .disabled(!device.available || (device.selected && !canDeselect))
+            .help(device.available ? displayName : "\(displayName) is unavailable")
+
+            if device.selected, device.available, let volume = device.volume {
+                Slider(value: Binding(
+                    get: { volumeWhileEditing ?? Double(volume) },
+                    set: { value in
+                        if volumeWhileEditing != nil {
+                            volumeWhileEditing = value
+                        } else {
+                            setVolume(Int(value))
+                        }
+                    }
+                ), in: 0...100, step: 1) {
+                    Text("Volume for \(displayName)")
+                } onEditingChanged: { editing in
+                    if editing {
+                        volumeWhileEditing = Double(volume)
+                    } else if let edited = volumeWhileEditing {
+                        volumeWhileEditing = nil
+                        if Int(edited) != volume { setVolume(Int(edited)) }
+                    }
+                }
+                .labelsHidden()
+                .controlSize(.small)
+                .padding(.leading, 28)
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    private var symbol: String {
         switch device.kind {
         case "computer": return "laptopcomputer"
         case "homepod": return "homepod.fill"
         case "apple tv": return "appletv.fill"
-        case "airport express": return "hifispeaker.fill"
         case "bluetooth device": return "headphones"
         case "tv": return "tv"
         default: return "hifispeaker.fill"

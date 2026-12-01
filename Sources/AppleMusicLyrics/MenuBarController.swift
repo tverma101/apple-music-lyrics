@@ -136,7 +136,8 @@ final class MenuBarController: NSObject {
             line = Self.englishLine(in: lyrics, at: index)
         }
         if AppPreferences.menuBarLyricsSweep {
-            setKaraokeTitle(line: line, track: track)
+            let timed = Self.lineWithEstimatedTiming(line, in: lyrics, at: index, duration: track.duration)
+            setKaraokeTitle(line: timed, track: track)
         } else {
             let text = line.text.trimmingCharacters(in: .whitespacesAndNewlines)
             setStaticTitle(fitted((track.state == .paused ? "⏸ " : "") + (text.isEmpty ? "♪" : text)))
@@ -174,6 +175,21 @@ final class MenuBarController: NSObject {
             characters.removeLast()
         }
         return String(characters).trimmingCharacters(in: .whitespaces) + "…"
+    }
+
+    /// Ordinary LRC supplies a start time for each line, not for each word.
+    /// Estimate one timed segment so the menu bar can fill through that line.
+    static func lineWithEstimatedTiming(
+        _ line: LyricLine, in lyrics: LyricsDocument, at index: Int, duration: TimeInterval
+    ) -> LyricLine {
+        guard line.words.isEmpty, !line.text.isEmpty else { return line }
+        let next = lyrics.lines.dropFirst(index + 1).first { $0.time > line.time }?.time
+        let end = next ?? (duration > line.time ? min(duration, line.time + 4) : line.time + 4)
+        return LyricLine(
+            time: line.time, text: line.text,
+            words: [LyricWord(text: line.text, start: line.time, end: max(line.time + 0.01, end))],
+            translation: line.translation, transliteration: line.transliteration
+        )
     }
 
     /// The line at `index` with its English translation as the text, timed as
@@ -496,12 +512,12 @@ final class MenuBarController: NSObject {
         karaokeTitleView.isHidden = true
         statusItem.length = NSStatusItem.variableLength
         statusItem.button?.title = title
+        statusItem.button?.setAccessibilityLabel(title)
     }
 
     private func setKaraokeTitle(line: LyricLine, track: TrackInfo) {
         guard let button = statusItem.button else { return }
 
-        let displayText = karaokeTitleView.update(line: line, track: track, limit: 120)
         let screen = button.window?.screen ?? NSScreen.main
         let screenWidth = screen?.frame.width ?? 1440
         let maximumWidth: CGFloat
@@ -516,18 +532,13 @@ final class MenuBarController: NSObject {
         }
         // Keep the width stable between lines without reserving excessive
         // menu bar space for short lyrics. Longer lines scroll within the view.
-        statusItem.length = maximumWidth
-        if button.attributedTitle.string != displayText {
-            button.attributedTitle = NSAttributedString(
-                string: displayText,
-                attributes: [
-                    .font: NSFont.menuBarFont(ofSize: 13),
-                    .foregroundColor: NSColor.clear
-                ]
-            )
-        }
+        if statusItem.length != maximumWidth { statusItem.length = maximumWidth }
+        let displayText = karaokeTitleView.update(line: line, track: track, limit: 120)
+        // The custom view draws the title. Keeping a second transparent copy
+        // makes AppKit typeset it again for every status-item snapshot.
+        if !button.attributedTitle.string.isEmpty { button.title = "" }
+        if button.accessibilityLabel() != displayText { button.setAccessibilityLabel(displayText) }
         karaokeTitleView.isHidden = false
-        karaokeTitleView.needsDisplay = true
     }
 
     private func truncate(_ text: String, limit: Int = 48) -> String {
@@ -1081,6 +1092,7 @@ private final class MenuPlayerView: NSView {
 
 // MARK: - Smooth menu bar karaoke
 
+/// Uses Core Animation for the highlight and horizontal scroll between playback samples.
 private final class KaraokeStatusTitleView: NSView {
     private struct TimedGlyph {
         let start: TimeInterval
@@ -1098,203 +1110,345 @@ private final class KaraokeStatusTitleView: NSView {
         let glyphs: [TimedGlyph]
     }
 
-    private struct PreviousLine {
-        let text: String
-        let segments: [Segment]
-        let prefixLength: Int
-        let prefixWidth: CGFloat
-        let originX: CGFloat
-        let startedAt: CFTimeInterval
+    /// All layers belonging to one rendered lyric line.
+    private struct LineLayers {
+        let container: CALayer
+        let upcoming: CATextLayer
+        let sung: CATextLayer
+        let mask: CALayer
     }
 
     private static let lineTransitionDuration: CFTimeInterval = 0.33
+
     private let font = NSFont.menuBarFont(ofSize: 13)
     private var displayText = ""
     private var segments: [Segment] = []
     private var prefixLength = 0
+    private var prefixWidth: CGFloat = 0
+    private var textSize = CGSize.zero
     private var basePosition: TimeInterval = 0
     private var sampledAt: CFTimeInterval = 0
     private var isPlaying = false
-    private var displayTimer: Timer?
-    private var currentLineID: String?
-    private var renderedOriginX: CGFloat?
-    private var lastDrawTime: CFTimeInterval = 0
-    private var prefixWidth: CGFloat = 0
-    private var previousLine: PreviousLine?
+    private var displayedLine: LyricLine?
+    private var displayedTrackKey: String?
+    private var displayedPaused = false
+    private var displayedLimit = 0
+    private var laidOutSize = CGSize.zero
+    private var current: LineLayers?
+    private var retired: [(layer: CALayer, removeAt: CFTimeInterval)] = []
+    private var fadePurgeTimer: Timer?
     private var activeColor = AppPreferences.menuBarLyricsActiveColor
     private var inactiveColor = AppPreferences.menuBarLyricsInactiveColor
+    private var attributedCache: [String: (upcoming: NSAttributedString, sung: NSAttributedString)] = [:]
 
     override var isFlipped: Bool { true }
+
+    override init(frame frameRect: NSRect) {
+        super.init(frame: frameRect)
+        wantsLayer = true
+        layer?.backgroundColor = NSColor.clear.cgColor
+        layer?.contentsScale = Self.displayScale
+    }
+
+    required init?(coder: NSCoder) {
+        super.init(coder: coder)
+        wantsLayer = true
+        layer?.backgroundColor = NSColor.clear.cgColor
+        layer?.contentsScale = Self.displayScale
+    }
 
     override func hitTest(_ point: NSPoint) -> NSView? {
         nil
     }
 
     deinit {
-        displayTimer?.invalidate()
+        fadePurgeTimer?.invalidate()
+        removeAllLineLayers()
     }
+
+    private static var displayScale: CGFloat {
+        NSScreen.main?.backingScaleFactor ?? 2
+    }
+
+    // MARK: Public API
 
     func update(line: LyricLine, track: TrackInfo, limit: Int) -> String {
         let now = CACurrentMediaTime()
         let estimated = interpolatedPosition(at: now)
-        if currentLineID != line.id {
-            if currentLineID != nil,
-               !displayText.isEmpty,
-               !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
-                let textWidth = measuredWidth(of: displayText)
-                previousLine = PreviousLine(
-                    text: displayText,
-                    segments: segments,
-                    prefixLength: prefixLength,
-                    prefixWidth: prefixWidth,
-                    originX: renderedOriginX ?? horizontalOrigin(
-                        textWidth: textWidth,
-                        position: estimated,
-                        segments: segments,
-                        prefixWidth: prefixWidth
-                    ),
-                    startedAt: now
-                )
-            } else {
-                previousLine = nil
-            }
-            currentLineID = line.id
-            renderedOriginX = nil
-            lastDrawTime = now
+        let playing = track.state == .playing
+        let paused = track.state == .paused
+        let trackKey = track.identityKey
+        let lineChanged = displayedTrackKey != trackKey || displayedLine != line
+        let textChanged = lineChanged || displayedPaused != paused || displayedLimit != limit
+        if lineChanged {
+            retireCurrentLine(
+                fade: current != nil && !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
+            )
+            current = makeLineLayers()
         }
         let error = track.position - estimated
-        if isPlaying, abs(error) < 0.75 {
-            // Small sample corrections should not become visible motion.
-            basePosition = estimated + error * 0.06
-        } else {
+        let clockChanged = isPlaying != playing || abs(error) > (playing ? 0.12 : 0)
+        if clockChanged || lineChanged {
             basePosition = track.position
+            sampledAt = now
         }
-        sampledAt = now
-        isPlaying = track.state == .playing
+        isPlaying = playing
 
-        rebuildDisplay(line: line, paused: track.state == .paused, limit: limit)
-        if isPlaying || previousLine != nil {
-            activateTimer()
-        } else {
-            stopTimer()
+        if textChanged {
+            displayedLine = line
+            displayedTrackKey = trackKey
+            displayedPaused = paused
+            displayedLimit = limit
+            rebuildDisplay(line: line, paused: paused, limit: limit)
         }
-        needsDisplay = true
+        if clockChanged || textChanged || laidOutSize != bounds.size {
+            layoutLine(at: now)
+        }
         return displayText
     }
 
+    override func layout() {
+        super.layout()
+        if laidOutSize != bounds.size { layoutLine(at: CACurrentMediaTime()) }
+    }
+
     func deactivate() {
-        stopTimer()
+        fadePurgeTimer?.invalidate()
+        fadePurgeTimer = nil
+        removeAllLineLayers()
+        displayedLine = nil
+        displayedTrackKey = nil
         displayText = ""
         segments = []
-        currentLineID = nil
-        renderedOriginX = nil
-        previousLine = nil
+        prefixLength = 0
+        prefixWidth = 0
+        textSize = .zero
     }
 
     func reloadColors() {
         activeColor = AppPreferences.menuBarLyricsActiveColor
         inactiveColor = AppPreferences.menuBarLyricsInactiveColor
         attributedCache.removeAll()
-        needsDisplay = true
+        guard let current else { return }
+        let upcoming = attributedUpcoming(for: displayText)
+        let sung = attributedSung(for: displayText)
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        current.upcoming.string = upcoming
+        current.sung.string = sung
+        CATransaction.commit()
     }
 
-    override func draw(_ dirtyRect: NSRect) {
-        super.draw(dirtyRect)
-        guard !displayText.isEmpty else { return }
+    // MARK: Layer construction
 
-        let textSize = NSSize(
-            width: measuredWidth(of: displayText),
-            height: measuredHeight(of: displayText)
-        )
-        let now = CACurrentMediaTime()
-        let position = interpolatedPosition(at: now)
-        let targetOriginX = horizontalOrigin(
-            textWidth: textSize.width,
-            position: position,
-            segments: segments,
-            prefixWidth: prefixWidth
-        )
-        let origin = NSPoint(
-            x: smoothedOrigin(target: targetOriginX, at: now),
-            y: floor((bounds.height - textSize.height) / 2)
-        )
+    private func makeLineLayers() -> LineLayers {
+        let noActions = [
+            "bounds": NSNull(),
+            "position": NSNull(),
+            "frame": NSNull(),
+            "opacity": NSNull(),
+            "string": NSNull(),
+        ]
+        let scale = Self.displayScale
 
-        if let previousLine {
-            let elapsed = now - previousLine.startedAt
-            let linearProgress = min(1, max(0, elapsed / Self.lineTransitionDuration))
-            let progress = linearProgress * linearProgress * (3 - 2 * linearProgress)
-            drawLine(
-                text: previousLine.text,
-                segments: previousLine.segments,
-                prefixLength: previousLine.prefixLength,
-                prefixWidth: previousLine.prefixWidth,
-                position: position,
-                origin: NSPoint(
-                    x: previousLine.originX,
-                    y: floor((bounds.height - measuredHeight(of: previousLine.text)) / 2)
-                ),
-                alpha: 1 - progress
-            )
-            drawLine(
-                text: displayText,
-                segments: segments,
-                prefixLength: prefixLength,
-                prefixWidth: prefixWidth,
-                position: position,
-                origin: origin,
-                alpha: progress
-            )
-            if linearProgress >= 1 {
-                self.previousLine = nil
-                if !isPlaying {
-                    stopTimer()
-                }
-            }
+        let container = CALayer()
+        container.anchorPoint = CGPoint(x: 0, y: 0)
+        container.isHidden = false
+        container.opacity = 1
+        container.contentsScale = scale
+        container.actions = noActions
+
+        let upcoming = CATextLayer()
+        upcoming.anchorPoint = CGPoint(x: 0, y: 0)
+        upcoming.isWrapped = false
+        upcoming.truncationMode = .none
+        upcoming.alignmentMode = .left
+        upcoming.contentsScale = scale
+        upcoming.backgroundColor = NSColor.clear.cgColor
+        upcoming.actions = noActions
+
+        let sung = CATextLayer()
+        sung.anchorPoint = CGPoint(x: 0, y: 0)
+        sung.isWrapped = false
+        sung.truncationMode = .none
+        sung.alignmentMode = .left
+        sung.contentsScale = scale
+        sung.backgroundColor = NSColor.clear.cgColor
+        sung.actions = noActions
+
+        let mask = CALayer()
+        mask.anchorPoint = CGPoint(x: 0, y: 0.5)
+        mask.backgroundColor = NSColor.black.cgColor
+        mask.contentsScale = scale
+        mask.actions = noActions
+        sung.mask = mask
+
+        container.addSublayer(upcoming)
+        container.addSublayer(sung)
+        layer?.addSublayer(container)
+        return LineLayers(
+            container: container,
+            upcoming: upcoming,
+            sung: sung,
+            mask: mask
+        )
+    }
+
+    private func retireCurrentLine(fade: Bool) {
+        guard let current else { return }
+        self.current = nil
+        if fade {
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            current.container.opacity = 0
+            CATransaction.commit()
+            let animation = CABasicAnimation(keyPath: "opacity")
+            animation.fromValue = 1
+            animation.toValue = 0
+            animation.duration = Self.lineTransitionDuration
+            current.container.add(animation, forKey: "fadeOut")
+            retired.append((current.container, CACurrentMediaTime() + Self.lineTransitionDuration))
+            scheduleFadePurge()
         } else {
-            drawLine(
-                text: displayText,
-                segments: segments,
-                prefixLength: prefixLength,
-                prefixWidth: prefixWidth,
-                position: position,
-                origin: origin,
-                alpha: 1
-            )
+            current.container.removeFromSuperlayer()
         }
-        lastDrawnSungWidth = Self.sungWidth(
+    }
+
+    private func scheduleFadePurge() {
+        guard fadePurgeTimer == nil, let deadline = retired.first?.removeAt else { return }
+        let timer = Timer(timeInterval: max(0.001, deadline - CACurrentMediaTime()), repeats: false) { [weak self] _ in
+            guard let self else { return }
+            self.fadePurgeTimer = nil
+            let now = CACurrentMediaTime()
+            self.retired.removeAll { entry in
+                guard now >= entry.removeAt else { return false }
+                entry.layer.removeFromSuperlayer()
+                return true
+            }
+            self.scheduleFadePurge()
+        }
+        fadePurgeTimer = timer
+        RunLoop.main.add(timer, forMode: .common)
+    }
+
+    private func removeAllLineLayers() {
+        current?.container.removeFromSuperlayer()
+        current = nil
+        for entry in retired { entry.layer.removeFromSuperlayer() }
+        retired.removeAll()
+    }
+
+    // MARK: Layout and animation
+
+    private func layoutLine(at now: CFTimeInterval) {
+        guard let current else { return }
+        laidOutSize = bounds.size
+        let position = interpolatedPosition(at: now)
+        let height = textSize.height
+        let width = textSize.width
+        let padding: CGFloat = 7
+        let y = floor((bounds.height - height) / 2)
+        let scrollable = width > bounds.width - padding * 2
+
+        // Sung fraction of the line at `position`; piecewise linear between
+        // glyph boundaries, which is exactly what the keyframes sample.
+        let lineEnd = segments.map(\.end).max() ?? position
+        let sungNow = Self.sungWidth(
             segments: segments, prefixLength: prefixLength, prefixWidth: prefixWidth, position: position
         )
-        lastDrawnOriginX = origin.x
+
+        current.container.removeAllAnimations()
+        current.mask.removeAllAnimations()
+
+        let duration = lineEnd - position
+        if isPlaying, duration > 0.05 {
+            let times = keyframeTimes(position: position, end: lineEnd)
+            let yOrigin = y
+            if scrollable {
+                let xValues = times.map {
+                    horizontalOrigin(textWidth: width, position: $0, segments: segments, prefixWidth: prefixWidth)
+                }
+                addKeyframes(
+                    to: current.container,
+                    keyPath: "position.x",
+                    times: times,
+                    values: xValues,
+                    duration: duration
+                )
+                current.container.position = CGPoint(x: xValues.last ?? 0, y: yOrigin)
+            } else {
+                current.container.position = CGPoint(x: floor((bounds.width - width) / 2), y: yOrigin)
+            }
+            let widthValues = times.map {
+                Self.sungWidth(
+                    segments: segments,
+                    prefixLength: prefixLength,
+                    prefixWidth: prefixWidth,
+                    position: $0
+                )
+            }
+            addKeyframes(
+                to: current.mask,
+                keyPath: "bounds.size.width",
+                times: times,
+                values: widthValues,
+                duration: duration
+            )
+            current.mask.bounds = CGRect(x: 0, y: 0, width: widthValues.last ?? sungNow, height: height)
+            current.mask.position = CGPoint(x: 0, y: height / 2)
+        } else {
+            let originX: CGFloat
+            if scrollable {
+                originX = horizontalOrigin(
+                    textWidth: width,
+                    position: position,
+                    segments: segments,
+                    prefixWidth: prefixWidth
+                )
+            } else {
+                originX = floor((bounds.width - width) / 2)
+            }
+            current.container.position = CGPoint(x: originX, y: y)
+            current.mask.bounds = CGRect(x: 0, y: 0, width: sungNow, height: height)
+            current.mask.position = CGPoint(x: 0, y: height / 2)
+        }
     }
 
-    private func drawLine(
-        text: String,
-        segments: [Segment],
-        prefixLength: Int,
-        prefixWidth: CGFloat,
-        position: TimeInterval,
-        origin: NSPoint,
-        alpha: CGFloat
-    ) {
-        guard alpha > 0 else { return }
-        let strings = attributedStrings(for: text)
-
-        NSGraphicsContext.saveGraphicsState()
-        NSGraphicsContext.current?.cgContext.setAlpha(alpha)
-        // Sung text always runs left to right, so the whole highlight is one
-        // clip rectangle: two string draws per frame instead of two per letter.
-        strings.upcoming.draw(at: origin)
-        let sung = Self.sungWidth(
-            segments: segments,
-            prefixLength: prefixLength,
-            prefixWidth: prefixWidth,
-            position: position
-        )
-        if sung > 0 {
-            NSBezierPath(rect: NSRect(x: origin.x, y: origin.y, width: sung, height: bounds.height)).addClip()
-            strings.sung.draw(at: origin)
+    /// Sample times that capture every change in the piecewise-linear curves
+    /// the sung width and scroll position follow.
+    private func keyframeTimes(position: TimeInterval, end: TimeInterval) -> [TimeInterval] {
+        var times: [TimeInterval] = [position, end]
+        for segment in segments {
+            for candidate in [segment.start, segment.end] {
+                if candidate > position, candidate < end { times.append(candidate) }
+            }
+            for glyph in segment.glyphs {
+                if glyph.start > position, glyph.start < end { times.append(glyph.start) }
+                if glyph.end > position, glyph.end < end { times.append(glyph.end) }
+            }
         }
-        NSGraphicsContext.restoreGraphicsState()
+        times.sort()
+        var deduped: [TimeInterval] = []
+        for time in times where time > (deduped.last ?? -.infinity) + 0.001 {
+            deduped.append(time)
+        }
+        return deduped
+    }
+
+    private func addKeyframes(
+        to layer: CALayer,
+        keyPath: String,
+        times: [TimeInterval],
+        values: [CGFloat],
+        duration: CFTimeInterval
+    ) {
+        guard times.count == values.count, times.count >= 2, duration > 0 else { return }
+        let animation = CAKeyframeAnimation(keyPath: keyPath)
+        animation.values = values.map { NSNumber(value: Double($0)) }
+        animation.keyTimes = times.map { NSNumber(value: ($0 - times[0]) / duration) }
+        animation.calculationMode = .linear
+        animation.duration = duration
+        layer.add(animation, forKey: keyPath)
     }
 
     /// Width of the already-sung part of a line at `position`.
@@ -1319,41 +1473,6 @@ private final class KaraokeStatusTitleView: NSView {
             }
         }
         return width
-    }
-
-    private var attributedCache: [String: (upcoming: NSAttributedString, sung: NSAttributedString)] = [:]
-
-    private func attributedStrings(for text: String) -> (upcoming: NSAttributedString, sung: NSAttributedString) {
-        if let cached = attributedCache[text] { return cached }
-        if attributedCache.count > 4 { attributedCache.removeAll(keepingCapacity: true) }
-        let paragraph = NSMutableParagraphStyle()
-        paragraph.lineBreakMode = .byClipping
-        let make = { (color: NSColor) in
-            NSAttributedString(string: text, attributes: [.font: self.font, .foregroundColor: color, .paragraphStyle: paragraph])
-        }
-        let value = (upcoming: make(inactiveColor), sung: make(activeColor))
-        attributedCache[text] = value
-        return value
-    }
-
-    /// What the last frame showed; the display timer skips frames that would
-    /// look identical (between words, after the line is fully sung).
-    private var lastDrawnSungWidth: CGFloat = -1
-    private var lastDrawnOriginX: CGFloat = .nan
-
-    private func frameWouldChange() -> Bool {
-        guard previousLine == nil, !displayText.isEmpty else { return true }
-        let position = interpolatedPosition(at: CACurrentMediaTime())
-        let sung = Self.sungWidth(segments: segments, prefixLength: prefixLength, prefixWidth: prefixWidth, position: position)
-        if abs(sung - lastDrawnSungWidth) >= 0.25 { return true }
-        let target = horizontalOrigin(
-            textWidth: measuredWidth(of: displayText),
-            position: position,
-            segments: segments,
-            prefixWidth: prefixWidth
-        )
-        guard let rendered = renderedOriginX, !lastDrawnOriginX.isNaN else { return true }
-        return abs(target - rendered) >= 0.25 || abs(rendered - lastDrawnOriginX) >= 0.25
     }
 
     private func horizontalOrigin(
@@ -1386,27 +1505,11 @@ private final class KaraokeStatusTitleView: NSView {
         return floor(min(padding, max(minimum, desired)))
     }
 
-    private func measuredWidth(of text: String) -> CGFloat {
-        (text as NSString).size(withAttributes: [.font: font]).width
+    private func interpolatedPosition(at now: CFTimeInterval) -> TimeInterval {
+        basePosition + (isPlaying ? max(0, now - sampledAt) : 0)
     }
 
-    private func measuredHeight(of text: String) -> CGFloat {
-        (text as NSString).size(withAttributes: [.font: font]).height
-    }
-
-    private func smoothedOrigin(target: CGFloat, at now: CFTimeInterval) -> CGFloat {
-        guard let renderedOriginX else {
-            self.renderedOriginX = target
-            lastDrawTime = now
-            return target
-        }
-        let elapsed = min(0.05, max(1.0 / 240.0, now - lastDrawTime))
-        let blend = 1 - exp(-elapsed / 0.09)
-        let next = renderedOriginX + (target - renderedOriginX) * blend
-        self.renderedOriginX = next
-        lastDrawTime = now
-        return next
-    }
+    // MARK: Display text and segments
 
     private func rebuildDisplay(line: LyricLine, paused: Bool, limit: Int) {
         let prefix = paused ? "⏸ " : ""
@@ -1453,8 +1556,12 @@ private final class KaraokeStatusTitleView: NSView {
             let lastRange = result.rangeOfComposedCharacterSequence(at: result.length - 1)
             result.replaceCharacters(in: lastRange, with: "…")
             rebuilt = rebuilt.compactMap { segment in
-                guard NSMaxRange(segment.range) <= result.length else { return nil }
-                return segment
+                guard segment.range.location <= lastRange.location else { return nil }
+                guard NSMaxRange(segment.range) > lastRange.location else { return segment }
+                return Segment(
+                    range: NSRange(location: segment.range.location, length: result.length - segment.range.location),
+                    start: segment.start, end: segment.end, offset: 0, width: 0, glyphs: []
+                )
             }
         }
 
@@ -1488,6 +1595,46 @@ private final class KaraokeStatusTitleView: NSView {
                 from: NSRange(location: 0, length: prefixLength)
             ).size().width
             : 0
+
+        textSize = metrics.size()
+        upcomingAttributed = makeAttributedString(for: displayText, color: inactiveColor)
+        sungAttributed = makeAttributedString(for: displayText, color: activeColor)
+        attributedCache[displayText] = (upcomingAttributed, sungAttributed)
+        if attributedCache.count > 8 { attributedCache.removeAll(keepingCapacity: true) }
+        if let current {
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            current.upcoming.string = upcomingAttributed
+            current.sung.string = sungAttributed
+            current.upcoming.frame = CGRect(x: 0, y: 0, width: textSize.width, height: textSize.height)
+            current.sung.frame = current.upcoming.frame
+            current.mask.bounds = CGRect(x: 0, y: 0, width: 0, height: textSize.height)
+            current.mask.position = CGPoint(x: 0, y: textSize.height / 2)
+            current.container.bounds = CGRect(x: 0, y: 0, width: textSize.width, height: textSize.height)
+            CATransaction.commit()
+        }
+    }
+
+    private var upcomingAttributed = NSAttributedString()
+    private var sungAttributed = NSAttributedString()
+
+    private func attributedUpcoming(for text: String) -> NSAttributedString {
+        if let cached = attributedCache[text] { return cached.upcoming }
+        return makeAttributedString(for: text, color: inactiveColor)
+    }
+
+    private func attributedSung(for text: String) -> NSAttributedString {
+        if let cached = attributedCache[text] { return cached.sung }
+        return makeAttributedString(for: text, color: activeColor)
+    }
+
+    private func makeAttributedString(for text: String, color: NSColor) -> NSAttributedString {
+        let paragraph = NSMutableParagraphStyle()
+        paragraph.lineBreakMode = .byClipping
+        return NSAttributedString(
+            string: text,
+            attributes: [.font: font, .foregroundColor: color, .paragraphStyle: paragraph]
+        )
     }
 
     private func timedGlyphs(
@@ -1525,27 +1672,5 @@ private final class KaraokeStatusTitleView: NSView {
                 width: width
             )
         }
-    }
-
-    private func activateTimer() {
-        guard displayTimer == nil, isPlaying || previousLine != nil else { return }
-        // 30 fps is smooth for a sweep this small, and every menu bar redraw
-        // also makes macOS re-snapshot the item for each display.
-        let timer = Timer(timeInterval: 1.0 / 30.0, repeats: true) { [weak self] _ in
-            guard let self, self.frameWouldChange() else { return }
-            self.needsDisplay = true
-        }
-        timer.tolerance = 0.008
-        displayTimer = timer
-        RunLoop.main.add(timer, forMode: .common)
-    }
-
-    private func stopTimer() {
-        displayTimer?.invalidate()
-        displayTimer = nil
-    }
-
-    private func interpolatedPosition(at now: CFTimeInterval) -> TimeInterval {
-        basePosition + (isPlaying ? max(0, now - sampledAt) : 0)
     }
 }

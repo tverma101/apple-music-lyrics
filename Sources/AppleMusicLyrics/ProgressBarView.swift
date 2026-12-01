@@ -22,7 +22,7 @@ struct ProgressScrubberBar: NSViewRepresentable {
     }
 
     func updateNSView(_ view: ProgressBarView, context: Context) {
-        view.refresh()
+        view.updatePlayback(isPlaying: isPlaying, trackKey: trackKey, duration: duration)
     }
 }
 
@@ -37,6 +37,14 @@ final class ProgressBarView: NSView {
     private var hovering = false
     private var dragFraction: CGFloat?
     private var trackingArea: NSTrackingArea?
+    private var playbackState: PlaybackState?
+    private var barWidth: CGFloat = 0
+
+    private struct PlaybackState: Equatable {
+        let isPlaying: Bool
+        let trackKey: String?
+        let duration: TimeInterval
+    }
 
     private static let barAreaHeight: CGFloat = 12
     private static let labelGap: CGFloat = 6
@@ -77,13 +85,19 @@ final class ProgressBarView: NSView {
         super.viewDidMoveToWindow()
         labelTimer?.invalidate()
         labelTimer = nil
-        guard window != nil else { return }
-        let timer = Timer(timeInterval: 1, repeats: true) { [weak self] _ in
-            MainActor.assumeIsolated { self?.refresh() }
+        if window != nil {
+            refresh()
+        } else {
+            cancelDrag()
+            fillLayer.removeAnimation(forKey: "progress")
         }
-        timer.tolerance = 0.1
-        RunLoop.main.add(timer, forMode: .common)
-        labelTimer = timer
+    }
+
+    func updatePlayback(isPlaying: Bool, trackKey: String?, duration: TimeInterval) {
+        let state = PlaybackState(isPlaying: isPlaying, trackKey: trackKey, duration: duration)
+        guard state != playbackState else { return }
+        if trackKey != playbackState?.trackKey { cancelDrag() }
+        playbackState = state
         refresh()
     }
 
@@ -93,7 +107,10 @@ final class ProgressBarView: NSView {
         let labelY = Self.barAreaHeight + Self.labelGap
         elapsedLabel.frame = NSRect(x: 0, y: labelY, width: bounds.width / 2, height: labelHeight)
         remainingLabel.frame = NSRect(x: bounds.width / 2, y: labelY, width: bounds.width / 2, height: labelHeight)
-        refresh()
+        if barWidth != bounds.width {
+            barWidth = bounds.width
+            refresh()
+        }
     }
 
     override func updateTrackingAreas() {
@@ -113,10 +130,9 @@ final class ProgressBarView: NSView {
     /// Puts the fill at the current position and, while playing, lets Core
     /// Animation carry it to the end of the song.
     func refresh() {
-        let duration = max(model.duration, 0.01)
+        let duration = model.duration
         let position = model.position()
-        let shownTime = dragFraction.map { TimeInterval($0) * duration } ?? position
-        let fraction = dragFraction ?? CGFloat(min(max(position / duration, 0), 1))
+        let fraction = duration > 0 ? (dragFraction ?? CGFloat(position / duration)) : 0
         let emphasized = hovering || dragFraction != nil
         let barHeight: CGFloat = emphasized ? 8 : 5
         let width = bounds.width
@@ -129,26 +145,46 @@ final class ProgressBarView: NSView {
         fillLayer.cornerRadius = barHeight / 2
         fillLayer.backgroundColor = NSColor.white.withAlphaComponent(emphasized ? 0.9 : 0.72).cgColor
         fillLayer.position = CGPoint(x: 0, y: barY + barHeight / 2)
-        let currentWidth = max(barHeight, width * fraction)
-        fillLayer.bounds = CGRect(x: 0, y: 0, width: currentWidth, height: barHeight)
-        fillLayer.removeAnimation(forKey: "progress")
+        let currentWidth = width * fraction
         let remaining = duration - position
-        if model.isPlaying, dragFraction == nil, remaining > 0.05, width > 0 {
+        let animating = window != nil && model.isPlaying && dragFraction == nil && remaining > 0 && width > 0
+        fillLayer.removeAnimation(forKey: "progress")
+        fillLayer.bounds = CGRect(x: 0, y: 0, width: animating ? width : currentWidth, height: barHeight)
+        if animating {
             let grow = CABasicAnimation(keyPath: "bounds.size.width")
             grow.fromValue = currentWidth
-            grow.toValue = max(barHeight, width)
+            grow.toValue = width
             grow.duration = remaining
             grow.timingFunction = CAMediaTimingFunction(name: .linear)
-            grow.fillMode = .forwards
-            grow.isRemovedOnCompletion = false
             fillLayer.add(grow, forKey: "progress")
         }
         CATransaction.commit()
+        refreshLabels()
+    }
 
-        let elapsedText = Self.format(shownTime)
-        let remainingText = "-" + Self.format(max(duration - shownTime, 0))
+    /// Wakes for the next visible second rather than restarting the fill.
+    private func refreshLabels() {
+        labelTimer?.invalidate()
+        labelTimer = nil
+        let duration = model.duration
+        let elapsed = dragFraction.map { TimeInterval($0) * duration } ?? model.position()
+        let remaining = max(0, duration - elapsed)
+        let elapsedText = Self.format(elapsed)
+        let remainingText = duration > 0 ? "-" + Self.format(remaining.rounded(.up)) : "—"
         if elapsedLabel.stringValue != elapsedText { elapsedLabel.stringValue = elapsedText }
         if remainingLabel.stringValue != remainingText { remainingLabel.stringValue = remainingText }
+
+        guard window != nil, model.isPlaying, dragFraction == nil,
+              duration == 0 || remaining > 0 else { return }
+        let elapsedBoundary = elapsed.rounded(.down) + 1 - elapsed
+        let remainingBoundary = remaining - (remaining.rounded(.up) - 1)
+        let nextUpdate = duration > 0 ? min(elapsedBoundary, remainingBoundary) : elapsedBoundary
+        let timer = Timer(timeInterval: max(0.01, nextUpdate), repeats: false) { [weak self] _ in
+            MainActor.assumeIsolated { self?.refreshLabels() }
+        }
+        timer.tolerance = 0.015
+        RunLoop.main.add(timer, forMode: .common)
+        labelTimer = timer
     }
 
     static func format(_ time: TimeInterval) -> String {
@@ -169,21 +205,29 @@ final class ProgressBarView: NSView {
     }
 
     override func mouseDown(with event: NSEvent) {
+        guard model.duration > 0 else { return }
         model.isScrubbing = true
+        model.pokeChrome()
         updateDrag(event)
     }
 
     override func mouseDragged(with event: NSEvent) {
-        updateDrag(event)
+        if dragFraction != nil { updateDrag(event) }
     }
 
     override func mouseUp(with event: NSEvent) {
+        guard dragFraction != nil else { return }
         updateDrag(event)
-        let fraction = dragFraction ?? 0
-        model.seek(to: TimeInterval(fraction) * max(model.duration, 0.01))
-        model.isScrubbing = false
+        let position = TimeInterval(dragFraction ?? 0) * model.duration
+        cancelDrag()
+        model.seek(to: position)
+        model.pokeChrome()
+    }
+
+    private func cancelDrag() {
+        guard dragFraction != nil else { return }
         dragFraction = nil
-        refresh()
+        model.isScrubbing = false
     }
 
     private func updateDrag(_ event: NSEvent) {

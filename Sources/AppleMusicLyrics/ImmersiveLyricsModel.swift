@@ -120,7 +120,17 @@ final class ImmersiveLyricsModel: ObservableObject {
     @Published private(set) var chromeVisible = true
     @Published private(set) var manualScrollOffset: CGFloat = 0
     @Published private(set) var isUserScrolling = false
-    @Published var isScrubbing = false
+    var isScrubbing = false
+    @Published var isAirPlayPickerOpen = false {
+        didSet {
+            if isAirPlayPickerOpen {
+                chromeHideWork?.cancel()
+                chromeHideWork = nil
+            } else if isActive {
+                pokeChrome()
+            }
+        }
+    }
     @Published var translationEditor: TranslationEditorRequest?
     /// Source language (BCP-47) that macOS can translate once downloaded.
     @Published private(set) var downloadableLanguage: String?
@@ -141,6 +151,7 @@ final class ImmersiveLyricsModel: ObservableObject {
     var onRevealLyricsFolder: (() -> Void)?
     var onShowCompactLyrics: (() -> Void)?
     var onClose: (() -> Void)?
+    var onChromeHidden: (() -> Void)?
     /// Called when the playback position jumps (seek, track change, resync),
     /// so views animating the clock on their own can resync.
     var onClockJump: (() -> Void)?
@@ -154,11 +165,11 @@ final class ImmersiveLyricsModel: ObservableObject {
     private var artworkTrackKey: String?
     private var basePosition: TimeInterval = 0
     private var sampledAt: CFTimeInterval = CACurrentMediaTime()
-    private var frozenPosition: TimeInterval?
-    private var frozenUntil: CFTimeInterval = 0
+    private var pendingSeekUntil: CFTimeInterval?
     private var tickTimer: Timer?
     private var extrasTimer: Timer?
     private var chromeHideWork: DispatchWorkItem?
+    private var chromeHideDeadline: CFTimeInterval = 0
     private var scrollResetWork: DispatchWorkItem?
     private var pendingExtrasUntil: CFTimeInterval = 0
     private(set) var isActive = false
@@ -194,6 +205,9 @@ final class ImmersiveLyricsModel: ObservableObject {
 
     func deactivate() {
         isActive = false
+        if isAirPlayPickerOpen { isAirPlayPickerOpen = false }
+        chromeHideWork?.cancel()
+        chromeHideWork = nil
         tickTimer?.invalidate()
         tickTimer = nil
         extrasTimer?.invalidate()
@@ -231,10 +245,14 @@ final class ImmersiveLyricsModel: ObservableObject {
 
     private func update(track newTrack: TrackInfo?, document newDocument: LyricsDocument, message: String?) {
         let trackChanged = newTrack?.identityKey != track?.identityKey
+        let resync: Bool
         if let newTrack {
-            ingestClock(newTrack, trackChanged: trackChanged)
+            resync = ingestClock(newTrack, trackChanged: trackChanged)
         } else {
-            isPlaying = false
+            resync = trackChanged
+            pendingSeekUntil = nil
+            basePosition = 0
+            if isPlaying { isPlaying = false }
         }
         // Position is tracked by the clock above; republishing `track` for
         // every playback sample would re-render every row several times a second.
@@ -243,7 +261,8 @@ final class ImmersiveLyricsModel: ObservableObject {
         }
         if statusMessage != message { statusMessage = message }
 
-        if newDocument != document || trackChanged {
+        let lyricsChanged = newDocument != document || trackChanged
+        if lyricsChanged {
             document = newDocument
             isSynced = newDocument.isSynced
             hasExactWordTiming = newDocument.wordTiming == .exact
@@ -255,9 +274,10 @@ final class ImmersiveLyricsModel: ObservableObject {
                 manualScrollOffset = 0
                 isUserScrolling = false
             }
-            tick()
             refreshDownloadableLanguage()
         }
+        if lyricsChanged || resync { tick() }
+        if resync { onClockJump?() }
         if trackChanged {
             loadArtworkIfNeeded(force: false)
             refreshExtras()
@@ -266,36 +286,27 @@ final class ImmersiveLyricsModel: ObservableObject {
 
     // MARK: - Clock
 
-    private func ingestClock(_ sample: TrackInfo, trackChanged: Bool) {
+    private func ingestClock(_ sample: TrackInfo, trackChanged: Bool) -> Bool {
         let now = CACurrentMediaTime()
-        if let frozenPosition, abs(sample.position - frozenPosition) < 0.8 || now >= frozenUntil {
-            self.frozenPosition = nil
-        }
         let playing = sample.state == .playing
         let estimated = position(at: now)
         let error = sample.position - estimated
-        var jumped = false
-        if !trackChanged, playing, isPlaying, abs(error) < 0.75 {
-            basePosition = estimated + error * 0.08
-        } else {
-            jumped = abs(error) > 0.3 || trackChanged
-            basePosition = sample.position
+        if let pendingSeekUntil, !trackChanged, now < pendingSeekUntil, abs(error) >= 0.8 {
+            return false
         }
+        pendingSeekUntil = nil
+
+        let playbackChanged = isPlaying != playing
+        let smooth = !trackChanged && !playbackChanged && playing && abs(error) < 0.25
+        basePosition = smooth ? estimated + error * 0.08 : sample.position
         sampledAt = now
-        if isPlaying != playing {
-            isPlaying = playing
-            tick()
-        } else if jumped {
-            tick()
-        }
-        if jumped { onClockJump?() }
+        if playbackChanged { isPlaying = playing }
+        return trackChanged || playbackChanged || (!smooth && abs(error) > 0.001)
     }
 
     func position(at now: CFTimeInterval = CACurrentMediaTime()) -> TimeInterval {
-        if let frozenPosition, now < frozenUntil {
-            return frozenPosition
-        }
-        return basePosition + (isPlaying ? max(0, now - sampledAt) : 0)
+        let position = max(0, basePosition + (isPlaying ? max(0, now - sampledAt) : 0))
+        return duration > 0 ? min(position, duration) : position
     }
 
     var duration: TimeInterval { track?.duration ?? 0 }
@@ -329,16 +340,12 @@ final class ImmersiveLyricsModel: ObservableObject {
     }
 
     private func scheduleNextTick(after index: Int?) {
-        guard isActive else { return }
-        // Re-check at least twice a second so seeks made in Music are caught.
-        var delay: TimeInterval = 0.5
-        if isPlaying {
-            let next = (index ?? -1) + 1
-            if items.indices.contains(next) {
-                let due = items[next].start - Self.scrollLead - position()
-                delay = min(max(due, 0.01), 0.5)
-            }
-        }
+        guard isActive, isPlaying else { return }
+        let next = (index ?? -1) + 1
+        guard items.indices.contains(next) else { return }
+        let nextPosition = items[next].start - Self.scrollLead
+        guard duration == 0 || nextPosition <= duration else { return }
+        let delay = max(nextPosition - position(), 0.01)
         let timer = Timer(timeInterval: delay, repeats: false) { [weak self] _ in
             MainActor.assumeIsolated { self?.tick() }
         }
@@ -386,11 +393,12 @@ final class ImmersiveLyricsModel: ObservableObject {
     // MARK: - Playback actions
 
     func seek(to position: TimeInterval) {
-        let clamped = max(0, min(position, max(duration - 0.5, 0)))
-        frozenPosition = clamped
-        frozenUntil = CACurrentMediaTime() + 1.5
+        guard position.isFinite, duration > 0 else { return }
+        let now = CACurrentMediaTime()
+        let clamped = max(0, min(position, duration))
+        pendingSeekUntil = now + 1.5
         basePosition = clamped
-        sampledAt = CACurrentMediaTime()
+        sampledAt = now
         endManualScroll(animated: true)
         tick()
         onClockJump?()
@@ -398,9 +406,14 @@ final class ImmersiveLyricsModel: ObservableObject {
     }
 
     func togglePlayPause() {
-        isPlaying.toggle()
-        basePosition = position()
-        sampledAt = CACurrentMediaTime()
+        if track != nil {
+            let now = CACurrentMediaTime()
+            basePosition = position(at: now)
+            sampledAt = now
+            isPlaying.toggle()
+            tick()
+            onClockJump?()
+        }
         onTogglePlayPause?()
     }
 
@@ -433,12 +446,16 @@ final class ImmersiveLyricsModel: ObservableObject {
 
     func openMusic() { extrasService.activateMusic() }
 
-    func fetchAirPlayDevices(completion: @escaping ([MusicAirPlayDevice]) -> Void) {
-        extrasService.fetchAirPlayDevices(completion: completion)
+    func fetchAirPlayDevices(maxAge: TimeInterval) async throws -> [MusicAirPlayDevice] {
+        try await extrasService.fetchAirPlayDevices(maxAge: maxAge)
     }
 
-    func setAirPlayDevices(named names: [String], completion: (() -> Void)? = nil) {
-        extrasService.setAirPlayDevices(named: names, completion: completion)
+    func setAirPlayDeviceSelected(id: Int32, selected: Bool) async throws -> [MusicAirPlayDevice] {
+        try await extrasService.setAirPlayDeviceSelected(id: id, selected: selected)
+    }
+
+    func setAirPlayDeviceVolume(id: Int32, volume: Int) async throws -> [MusicAirPlayDevice] {
+        try await extrasService.setAirPlayDeviceVolume(id: id, volume: volume)
     }
 
     /// Used by snapshot tests and previews, where Music.app is not queried.
@@ -563,21 +580,33 @@ final class ImmersiveLyricsModel: ObservableObject {
     // MARK: - Chrome and manual scrolling
 
     func pokeChrome() {
+        guard isActive, !isAirPlayPickerOpen else { return }
         if !chromeVisible {
             withAnimation(.easeOut(duration: 0.25)) { chromeVisible = true }
             // The controls were hidden, so their values may be stale.
             if CACurrentMediaTime() - lastExtrasFetch > 2 { refreshExtras() }
         }
-        chromeHideWork?.cancel()
+        chromeHideDeadline = CACurrentMediaTime() + 3
+        if chromeHideWork == nil { scheduleChromeHide(after: 3) }
+    }
+
+    private func scheduleChromeHide(after delay: TimeInterval) {
         let work = DispatchWorkItem { [weak self] in
             MainActor.assumeIsolated {
-                guard let self, !self.isScrubbing else { return }
+                guard let self else { return }
+                self.chromeHideWork = nil
+                guard self.isActive, !self.isScrubbing, !self.isAirPlayPickerOpen else { return }
+                let remaining = self.chromeHideDeadline - CACurrentMediaTime()
+                if remaining > 0 {
+                    self.scheduleChromeHide(after: remaining)
+                    return
+                }
                 withAnimation(.easeInOut(duration: 0.6)) { self.chromeVisible = false }
-                NSCursor.setHiddenUntilMouseMoves(true)
+                self.onChromeHidden?()
             }
         }
         chromeHideWork = work
-        DispatchQueue.main.asyncAfter(deadline: .now() + 3, execute: work)
+        DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: work)
     }
 
     func scroll(by delta: CGFloat, limit: ClosedRange<CGFloat>) {
