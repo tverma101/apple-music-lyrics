@@ -28,6 +28,7 @@ private enum MenuBarLyricsColorPreference: Int, CaseIterable {
 }
 
 final class MenuBarController: NSObject {
+    private let menuStatusItem: NSStatusItem
     private let statusItem: NSStatusItem
     private let menu = NSMenu()
     private let karaokeTitleView = KaraokeStatusTitleView()
@@ -78,6 +79,8 @@ final class MenuBarController: NSObject {
     private var exportableTrack: TrackInfo?
     private var floatingVisible = false
     private var selectedColorPreference: MenuBarLyricsColorPreference?
+    private var isMenuOpen = false
+    private var deferredTitleUpdate: (() -> Void)?
 
     var onRefreshLyrics: (() -> Void)?
     var onCheckForUpdates: (() -> Void)?
@@ -93,6 +96,8 @@ final class MenuBarController: NSObject {
     var onQuit: (() -> Void)?
 
     override init() {
+        // Create the compact launcher first, to the right of the optional lyrics.
+        menuStatusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
         statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
         super.init()
         immersiveItem.target = self
@@ -128,7 +133,7 @@ final class MenuBarController: NSObject {
         let line: LyricLine
         switch AppPreferences.menuBarLyricsMode {
         case .off:
-            setStaticTitle(track.state == .paused ? "⏸" : "♪")
+            setTitle(track.state == .paused ? "⏸" : "♪")
             return
         case .original:
             line = lyrics.lines[index]
@@ -140,15 +145,8 @@ final class MenuBarController: NSObject {
             setKaraokeTitle(line: timed, track: track)
         } else {
             let text = line.text.trimmingCharacters(in: .whitespacesAndNewlines)
-            setStaticTitle(fitted((track.state == .paused ? "⏸ " : "") + (text.isEmpty ? "♪" : text)))
+            setTitle(fitted((track.state == .paused ? "⏸ " : "") + (text.isEmpty ? "♪" : text)))
         }
-    }
-
-    /// Sets a plain title, touching the status item only when the text
-    /// changes, so the menu bar redraws once per lyric line.
-    private func setStaticTitle(_ title: String) {
-        guard statusItem.button?.title != title || !karaokeTitleView.isHidden else { return }
-        setTitle(title)
     }
 
     /// Shortens text to fit the menu bar width the sweeping title uses.
@@ -236,8 +234,18 @@ final class MenuBarController: NSObject {
     }
 
     private func configureStatusItem() {
+        if let button = menuStatusItem.button {
+            if let note = NSImage(systemSymbolName: "music.note", accessibilityDescription: nil) {
+                button.image = note
+            } else {
+                button.title = "♪"
+            }
+            button.toolTip = "Apple Music Lyrics"
+            button.setAccessibilityLabel("Apple Music Lyrics")
+        }
+        menu.delegate = self
+        menuStatusItem.menu = menu
         if let button = statusItem.button {
-            button.title = "♪"
             button.toolTip = "Apple Music Lyrics"
             button.font = NSFont.menuBarFont(ofSize: 13)
             button.imagePosition = .imageLeading
@@ -247,6 +255,7 @@ final class MenuBarController: NSObject {
             karaokeTitleView.isHidden = true
             button.addSubview(karaokeTitleView)
         }
+        statusItem.isVisible = false
         statusItem.menu = menu
     }
 
@@ -508,6 +517,13 @@ final class MenuBarController: NSObject {
     // MARK: - Helpers
 
     private func setTitle(_ title: String) {
+        if isMenuOpen {
+            deferredTitleUpdate = { [weak self] in self?.setTitle(title) }
+            return
+        }
+        let showsText = AppPreferences.menuBarLyricsVisible && title != "♪" && title != "⏸"
+        if statusItem.isVisible != showsText { statusItem.isVisible = showsText }
+        guard statusItem.button?.title != title || !karaokeTitleView.isHidden else { return }
         karaokeTitleView.deactivate()
         karaokeTitleView.isHidden = true
         statusItem.length = NSStatusItem.variableLength
@@ -516,7 +532,18 @@ final class MenuBarController: NSObject {
     }
 
     private func setKaraokeTitle(line: LyricLine, track: TrackInfo) {
+        if isMenuOpen {
+            deferredTitleUpdate = { [weak self] in self?.setKaraokeTitle(line: line, track: track) }
+            return
+        }
         guard let button = statusItem.button else { return }
+        let showsText = AppPreferences.menuBarLyricsVisible
+        if statusItem.isVisible != showsText { statusItem.isVisible = showsText }
+        guard showsText else {
+            karaokeTitleView.deactivate()
+            karaokeTitleView.isHidden = true
+            return
+        }
 
         let screen = button.window?.screen ?? NSScreen.main
         let screenWidth = screen?.frame.width ?? 1440
@@ -746,6 +773,21 @@ final class MenuBarController: NSObject {
 
 }
 
+extension MenuBarController: NSMenuDelegate {
+    func menuWillOpen(_ menu: NSMenu) {
+        isMenuOpen = true
+        playerView.menuOpenedAt = ProcessInfo.processInfo.systemUptime
+    }
+
+    func menuDidClose(_ menu: NSMenu) {
+        isMenuOpen = false
+        playerView.menuOpenedAt = nil
+        let update = deferredTitleUpdate
+        deferredTitleUpdate = nil
+        update?()
+    }
+}
+
 extension MenuBarController: NSMenuItemValidation {
     func validateMenuItem(_ menuItem: NSMenuItem) -> Bool {
         switch menuItem.action {
@@ -765,6 +807,74 @@ extension MenuBarController: NSMenuItemValidation {
 }
 
 // MARK: - Menu player
+
+private func isNewMenuClick(_ event: NSEvent, in control: NSView, openedAt: TimeInterval?) -> Bool {
+    guard let openedAt, event.type == .leftMouseDown, event.timestamp > openedAt,
+          let window = control.window else { return false }
+    if let eventWindow = event.window, eventWindow !== window { return false }
+    let point = event.window == nil
+        ? window.convertPoint(fromScreen: event.locationInWindow)
+        : event.locationInWindow
+    return control.bounds.contains(control.convert(point, from: nil))
+}
+
+private final class MenuTransportButton: NSButton {
+    var menuOpenedAt: TimeInterval?
+
+    override func mouseDown(with event: NSEvent) {
+        guard isEnabled, isNewMenuClick(event, in: self, openedAt: menuOpenedAt) else { return }
+        super.mouseDown(with: event)
+    }
+}
+
+final class MenuSeekSlider: NSSlider {
+    var menuOpenedAt: TimeInterval?
+    private var trackKey: String? {
+        didSet {
+            if trackKey != oldValue { pressedTrackKey = nil }
+        }
+    }
+    private(set) var isTrackingMouse = false
+    private var pressedTrackKey: String?
+    private var playbackPosition: TimeInterval = 0
+    private var playbackDuration: TimeInterval = 0
+
+    func updatePlayback(trackKey: String?, position: TimeInterval, duration: TimeInterval) {
+        self.trackKey = trackKey
+        playbackPosition = position
+        playbackDuration = duration
+        isEnabled = trackKey != nil && duration > 0
+        if !isTrackingMouse { displayPlaybackPosition() }
+    }
+
+    private func displayPlaybackPosition() {
+        maxValue = playbackDuration > 0 ? playbackDuration : 1
+        doubleValue = playbackPosition
+    }
+
+    override func mouseDown(with event: NSEvent) {
+        guard isEnabled, let trackKey, isNewMenuClick(event, in: self, openedAt: menuOpenedAt) else { return }
+        pressedTrackKey = trackKey
+        isTrackingMouse = true
+        defer {
+            isTrackingMouse = false
+            pressedTrackKey = nil
+            displayPlaybackPosition()
+        }
+        super.mouseDown(with: event)
+    }
+
+    func canSendSeek(for event: NSEvent?) -> Bool {
+        guard isEnabled, let trackKey, menuOpenedAt != nil else { return false }
+        if isTrackingMouse { return pressedTrackKey == trackKey }
+        // AppKit can deliver the status item's opening gesture to a custom
+        // menu view. Accept mouse actions only from the slider's own press.
+        switch event?.type {
+        case .leftMouseDown, .leftMouseDragged, .leftMouseUp: return false
+        default: return true
+        }
+    }
+}
 
 private final class CompactSliderCell: NSSliderCell {
     override var knobThickness: CGFloat { 10 }
@@ -800,16 +910,25 @@ private final class MenuPlayerView: NSView {
     private let artworkView = NSImageView()
     private let titleLabel = NSTextField(labelWithString: "Apple Music Lyrics")
     private let subtitleLabel = NSTextField(labelWithString: "Not Playing")
-    private let previousButton = NSButton()
-    private let playPauseButton = NSButton()
-    private let nextButton = NSButton()
-    private let slider = NSSlider(value: 0, minValue: 0, maxValue: 1, target: nil, action: nil)
+    private let previousButton = MenuTransportButton()
+    private let playPauseButton = MenuTransportButton()
+    private let nextButton = MenuTransportButton()
+    private let slider = MenuSeekSlider()
     private let elapsedLabel = NSTextField(labelWithString: "0:00")
     private let remainingLabel = NSTextField(labelWithString: "-0:00")
 
     private var displayedTrackKey: String?
     private var displayedArtworkURL: URL?
     private var artworkTask: URLSessionDataTask?
+
+    var menuOpenedAt: TimeInterval? {
+        didSet {
+            slider.menuOpenedAt = menuOpenedAt
+            previousButton.menuOpenedAt = menuOpenedAt
+            playPauseButton.menuOpenedAt = menuOpenedAt
+            nextButton.menuOpenedAt = menuOpenedAt
+        }
+    }
 
     var onSeek: ((TimeInterval) -> Void)?
     var onPreviousTrack: (() -> Void)?
@@ -989,8 +1108,7 @@ private final class MenuPlayerView: NSView {
             for button in [previousButton, playPauseButton, nextButton] {
                 button.isEnabled = false
             }
-            slider.isEnabled = false
-            slider.doubleValue = 0
+            slider.updatePlayback(trackKey: nil, position: 0, duration: 0)
             elapsedLabel.stringValue = "0:00"
             remainingLabel.stringValue = "-0:00"
             return
@@ -1020,9 +1138,7 @@ private final class MenuPlayerView: NSView {
 
         let duration = max(0, track.duration)
         let position = min(duration, max(0, track.position))
-        slider.isEnabled = duration > 0
-        slider.maxValue = max(1, duration)
-        slider.doubleValue = position
+        slider.updatePlayback(trackKey: track.identityKey, position: position, duration: duration)
         elapsedLabel.stringValue = formatTime(position)
         remainingLabel.stringValue = "-" + formatTime(max(0, duration - position))
 
@@ -1085,7 +1201,8 @@ private final class MenuPlayerView: NSView {
         onNextTrack?()
     }
 
-    @objc private func seek(_ sender: NSSlider) {
+    @objc private func seek(_ sender: MenuSeekSlider) {
+        guard sender.canSendSeek(for: NSApp.currentEvent), sender.doubleValue.isFinite else { return }
         onSeek?(sender.doubleValue)
     }
 }
