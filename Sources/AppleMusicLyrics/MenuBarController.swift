@@ -28,7 +28,6 @@ private enum MenuBarLyricsColorPreference: Int, CaseIterable {
 }
 
 final class MenuBarController: NSObject {
-    private let menuStatusItem: NSStatusItem
     private let statusItem: NSStatusItem
     private let menu = NSMenu()
     private let karaokeTitleView = KaraokeStatusTitleView()
@@ -96,8 +95,6 @@ final class MenuBarController: NSObject {
     var onQuit: (() -> Void)?
 
     override init() {
-        // Create the compact launcher first, to the right of the optional lyrics.
-        menuStatusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
         statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
         super.init()
         immersiveItem.target = self
@@ -161,9 +158,9 @@ final class MenuBarController: NSObject {
 
     private func fit(_ text: String) -> String {
         let screen = statusItem.button?.window?.screen ?? NSScreen.main
-        var maximumWidth: CGFloat = (screen?.frame.width ?? 1440) <= 1800 ? 180 : 200
+        var maximumWidth: CGFloat = (screen?.frame.width ?? 1440) <= 1800 ? 140 : 160
         if let rightArea = screen?.auxiliaryTopRightArea, rightArea.width > 0 {
-            maximumWidth = min(200, max(160, rightArea.width * 0.25))
+            maximumWidth = min(150, max(110, rightArea.width * 0.22))
         }
         let font = NSFont.menuBarFont(ofSize: 0)
         func width(_ value: String) -> CGFloat { (value as NSString).size(withAttributes: [.font: font]).width }
@@ -234,19 +231,11 @@ final class MenuBarController: NSObject {
     }
 
     private func configureStatusItem() {
-        if let button = menuStatusItem.button {
-            if let note = NSImage(systemSymbolName: "music.note", accessibilityDescription: nil) {
-                button.image = note
-            } else {
-                button.title = "♪"
-            }
+        menu.delegate = self
+        if let button = statusItem.button {
+            button.title = "♪"
             button.toolTip = "Apple Music Lyrics"
             button.setAccessibilityLabel("Apple Music Lyrics")
-        }
-        menu.delegate = self
-        menuStatusItem.menu = menu
-        if let button = statusItem.button {
-            button.toolTip = "Apple Music Lyrics"
             button.font = NSFont.menuBarFont(ofSize: 13)
             button.imagePosition = .imageLeading
             button.wantsLayer = true
@@ -255,7 +244,7 @@ final class MenuBarController: NSObject {
             karaokeTitleView.isHidden = true
             button.addSubview(karaokeTitleView)
         }
-        statusItem.isVisible = false
+        statusItem.isVisible = true
         statusItem.menu = menu
     }
 
@@ -480,15 +469,15 @@ final class MenuBarController: NSObject {
             playerView.update(track: nil, message: "Not Playing")
 
         case .musicNotRunning:
-            setTitle("♪ Music")
+            setTitle("♪")
             playerView.update(track: nil, message: "Open Music and start playing")
 
         case .stopped:
-            setTitle("♪ Stopped")
+            setTitle("⏸")
             playerView.update(track: nil, message: "Playback stopped")
 
         case .loadingLyrics(let track):
-            setTitle(truncate("… \(track.title)"))
+            setTitle("♪")
             playerView.update(track: track)
 
         case .showing(let track, let lyrics, let currentLine):
@@ -499,17 +488,16 @@ final class MenuBarController: NSObject {
                 updateKaraokeProgress(track: track, lyrics: lyrics)
             } else {
                 let prefix = track.state == .paused ? "⏸ " : ""
-                let display = currentLine.isEmpty ? track.displayName : menuBarText(for: currentLine, in: lyrics)
-                setTitle(truncate(prefix + display))
+                let display = currentLine.isEmpty ? "♪" : menuBarText(for: currentLine, in: lyrics)
+                setTitle(fitted(prefix + display))
             }
 
         case .noLyrics(let track):
-            let prefix = track.state == .paused ? "⏸ " : "♪ "
-            setTitle(truncate(prefix + track.displayName))
+            setTitle(track.state == .paused ? "⏸" : "♪")
             playerView.update(track: track)
 
         case .error(let message):
-            setTitle("♪ Error")
+            setTitle("♪")
             playerView.update(track: nil, message: message)
         }
     }
@@ -521,8 +509,7 @@ final class MenuBarController: NSObject {
             deferredTitleUpdate = { [weak self] in self?.setTitle(title) }
             return
         }
-        let showsText = AppPreferences.menuBarLyricsVisible && title != "♪" && title != "⏸"
-        if statusItem.isVisible != showsText { statusItem.isVisible = showsText }
+        if !statusItem.isVisible { statusItem.isVisible = true }
         guard statusItem.button?.title != title || !karaokeTitleView.isHidden else { return }
         karaokeTitleView.deactivate()
         karaokeTitleView.isHidden = true
@@ -537,11 +524,9 @@ final class MenuBarController: NSObject {
             return
         }
         guard let button = statusItem.button else { return }
-        let showsText = AppPreferences.menuBarLyricsVisible
-        if statusItem.isVisible != showsText { statusItem.isVisible = showsText }
-        guard showsText else {
-            karaokeTitleView.deactivate()
-            karaokeTitleView.isHidden = true
+        if !statusItem.isVisible { statusItem.isVisible = true }
+        guard AppPreferences.menuBarLyricsVisible else {
+            setTitle(track.state == .paused ? "⏸" : "♪")
             return
         }
 
@@ -551,11 +536,11 @@ final class MenuBarController: NSObject {
         if let rightArea = screen?.auxiliaryTopRightArea, rightArea.width > 0 {
             // On notched MacBooks, status items share only the area to the
             // right of the camera housing. Keep lyrics to a small fraction of it.
-            maximumWidth = min(200, max(160, rightArea.width * 0.25))
+            maximumWidth = min(150, max(110, rightArea.width * 0.22))
         } else if screenWidth <= 1800 {
-            maximumWidth = 180
+            maximumWidth = 140
         } else {
-            maximumWidth = 200
+            maximumWidth = 160
         }
         // Keep the width stable between lines without reserving excessive
         // menu bar space for short lyrics. Longer lines scroll within the view.
@@ -566,13 +551,6 @@ final class MenuBarController: NSObject {
         if !button.attributedTitle.string.isEmpty { button.title = "" }
         if button.accessibilityLabel() != displayText { button.setAccessibilityLabel(displayText) }
         karaokeTitleView.isHidden = false
-    }
-
-    private func truncate(_ text: String, limit: Int = 48) -> String {
-        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard trimmed.count > limit else { return trimmed }
-        let end = trimmed.index(trimmed.startIndex, offsetBy: limit - 1)
-        return String(trimmed[..<end]) + "…"
     }
 
     // MARK: - Actions

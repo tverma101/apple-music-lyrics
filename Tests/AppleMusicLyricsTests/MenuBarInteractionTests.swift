@@ -3,34 +3,56 @@ import XCTest
 @testable import AppleMusicLyrics
 
 final class MenuBarInteractionTests: XCTestCase {
-    func testCompactLauncherKeepsMenuWhenLyricsAreHiddenAndWhileMenuTracks() throws {
+    func testSingleLauncherStaysCompactUntilLyricsAreShown() throws {
         let previousVisibility = AppPreferences.menuBarLyricsVisible
-        defer { AppPreferences.menuBarLyricsVisible = previousVisibility }
+        let previousSweep = AppPreferences.menuBarLyricsSweep
+        defer {
+            AppPreferences.menuBarLyricsVisible = previousVisibility
+            AppPreferences.menuBarLyricsSweep = previousSweep
+        }
         AppPreferences.menuBarLyricsVisible = true
+        AppPreferences.menuBarLyricsSweep = false
 
         let controller = MenuBarController()
         let properties = Mirror(reflecting: controller).children
-        let launcher = try XCTUnwrap(properties.first { $0.label == "menuStatusItem" }?.value as? NSStatusItem)
-        let lyrics = try XCTUnwrap(properties.first { $0.label == "statusItem" }?.value as? NSStatusItem)
-        let menu = try XCTUnwrap(launcher.menu)
-        XCTAssertEqual(launcher.length, NSStatusItem.squareLength)
-        XCTAssertTrue(launcher.isVisible)
-        XCTAssertTrue(lyrics.menu === menu)
-        XCTAssertFalse(lyrics.isVisible)
+        XCTAssertNil(properties.first { $0.label == "menuStatusItem" })
+        let item = try XCTUnwrap(properties.first { $0.label == "statusItem" }?.value as? NSStatusItem)
+        let menu = try XCTUnwrap(item.menu)
+        XCTAssertTrue(item.isVisible)
+        XCTAssertEqual(item.button?.title, "♪")
 
-        let track = TrackInfo(title: "Song", artist: "Artist", album: "", duration: 180, position: 50, state: .playing)
-        controller.menuWillOpen(menu)
+        controller.apply(status: .musicNotRunning)
+        XCTAssertTrue(item.isVisible)
+        XCTAssertEqual(item.button?.title, "♪")
+
+        let track = TrackInfo(title: "Song", artist: "Artist", album: "", duration: 180, position: 2, state: .playing)
         controller.apply(status: .loadingLyrics(track))
-        XCTAssertFalse(lyrics.isVisible, "The menu anchor must stay in place during tracking")
+        XCTAssertEqual(item.button?.title, "♪", "Loading metadata must not duplicate the in-menu player state")
+
+        let lyrics = LyricsDocument(
+            lines: [
+                LyricLine(time: 1, text: "First line"),
+                LyricLine(time: 4, text: "Second line")
+            ],
+            plainText: nil,
+            source: "test",
+            isSynced: true,
+            wordTiming: .none
+        )
+        controller.apply(status: .showing(track: track, lyrics: lyrics, currentLine: "First line"))
+        XCTAssertTrue(item.button?.title.contains("First line") == true)
+
+        controller.menuWillOpen(menu)
+        let laterTrack = TrackInfo(title: "Song", artist: "Artist", album: "", duration: 180, position: 5, state: .playing)
+        controller.apply(status: .showing(track: laterTrack, lyrics: lyrics, currentLine: "Second line"))
+        XCTAssertTrue(item.button?.title.contains("First line") == true, "Geometry updates are deferred while the menu tracks")
         controller.menuDidClose(menu)
-        XCTAssertTrue(lyrics.isVisible)
-        XCTAssertTrue(lyrics.button?.title.contains("Song") == true)
+        XCTAssertTrue(item.button?.title.contains("Second line") == true)
 
         AppPreferences.menuBarLyricsVisible = false
-        controller.apply(status: .loadingLyrics(track))
-        XCTAssertFalse(lyrics.isVisible)
-        XCTAssertTrue(launcher.isVisible)
-        XCTAssertTrue(launcher.menu === menu)
+        controller.apply(status: .showing(track: laterTrack, lyrics: lyrics, currentLine: "Second line"))
+        XCTAssertTrue(item.isVisible)
+        XCTAssertEqual(item.button?.title, "♪", "Hiding lyrics must collapse the one launcher rather than remove it")
     }
 
     func testOpeningMouseReleaseCannotSeek() throws {
@@ -50,7 +72,7 @@ final class MenuBarInteractionTests: XCTestCase {
         XCTAssertFalse(slider.canSendSeek(for: nil))
     }
 
-    func testHiddenMenuBarLyricsStayHiddenForSweepingTitle() throws {
+    func testHiddenMenuBarLyricsCollapseSweepingTitleToOneIcon() throws {
         let previousVisibility = AppPreferences.menuBarLyricsVisible
         let previousSweep = AppPreferences.menuBarLyricsSweep
         defer {
@@ -61,9 +83,9 @@ final class MenuBarInteractionTests: XCTestCase {
         AppPreferences.menuBarLyricsSweep = true
 
         let controller = MenuBarController()
-        let item = try XCTUnwrap(
-            Mirror(reflecting: controller).children.first { $0.label == "statusItem" }?.value as? NSStatusItem
-        )
+        let properties = Mirror(reflecting: controller).children
+        let item = try XCTUnwrap(properties.first { $0.label == "statusItem" }?.value as? NSStatusItem)
+        let karaokeView = try XCTUnwrap(properties.first { $0.label == "karaokeTitleView" }?.value as? NSView)
         let line = LyricLine(time: 1, text: "Hidden lyric")
         let lyrics = LyricsDocument(
             lines: [line, LyricLine(time: 4, text: "Next")],
@@ -75,6 +97,8 @@ final class MenuBarInteractionTests: XCTestCase {
         let track = TrackInfo(title: "Song", artist: "Artist", album: "", duration: 10, position: 2, state: .playing)
         controller.updateKaraokeProgress(track: track, lyrics: lyrics)
 
-        XCTAssertFalse(item.isVisible)
+        XCTAssertTrue(item.isVisible)
+        XCTAssertEqual(item.button?.title, "♪")
+        XCTAssertTrue(karaokeView.isHidden)
     }
 }
