@@ -24,7 +24,10 @@ final class AppleMusicCacheLyricsProvider: @unchecked Sendable {
         self.databaseURL = root.appendingPathComponent("Cache.db")
     }
 
-    func lyrics(for track: TrackInfo) -> LyricsDocument {
+    func lyrics(
+        for track: TrackInfo,
+        shouldCancel: () -> Bool = { false }
+    ) -> LyricsDocument {
         var best: (match: TrackMetadataMatch, song: CatalogSong)?
         var readableCandidates = 0
         var decodedResponses = 0
@@ -39,6 +42,10 @@ final class AppleMusicCacheLyricsProvider: @unchecked Sendable {
                 + "candidates=\(candidates.count)"
         )
         for candidate in candidates {
+            if shouldCancel() {
+                logger.info("Lyrics lookup cancelled before completion")
+                return .empty
+            }
             guard let data = candidate.data() else {
                 continue
             }
@@ -50,6 +57,10 @@ final class AppleMusicCacheLyricsProvider: @unchecked Sendable {
             decodedResponses += 1
 
             for song in response.data {
+                if shouldCancel() {
+                    logger.info("Lyrics lookup cancelled before completion")
+                    return .empty
+                }
                 songsExamined += 1
                 guard song.relationships?.syllableLyrics?.data.first?.attributes.ttmlLocalizations != nil,
                       let match = metadataMatcher.match(song.attributes) else {

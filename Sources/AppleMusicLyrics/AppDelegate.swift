@@ -22,6 +22,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var lastTrackKeyForUI: String?
     private var lastLoggedPlaybackState: String?
     private var updateTask: Task<Void, Never>?
+    private var lyricsLoadTask: Task<Void, Never>?
+    private var lyricsLoadGeneration = 0
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         logger.startSession()
@@ -259,6 +261,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             latestTrack = nil
             currentTrackKey = nil
             currentLyrics = .empty
+            cancelLyricsLoad()
             apply(.stopped)
 
         case .musicNotRunning:
@@ -266,6 +269,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             latestTrack = nil
             currentTrackKey = nil
             currentLyrics = .empty
+            cancelLyricsLoad()
             apply(.musicNotRunning)
         }
     }
@@ -310,24 +314,36 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     private func loadLyrics(for track: TrackInfo, showLoading: Bool) {
+        lyricsLoadTask?.cancel()
+        lyricsLoadGeneration += 1
+        let generation = lyricsLoadGeneration
         isLoadingLyrics = true
         showsLoadingState = showLoading
         lastLyricsAttempt = Date()
         let key = track.identityKey
 
-        Task { [lyricsService] in
+        lyricsLoadTask = Task { [weak self, lyricsService] in
             let document = await lyricsService.lyrics(for: track)
-            await MainActor.run {
-                guard self.currentTrackKey == key else { return }
-                self.currentLyrics = document
-                self.isLoadingLyrics = false
-                self.showsLoadingState = false
-                if let latestTrack = self.latestTrack,
-                   latestTrack.identityKey == key {
-                    self.handle(track: latestTrack)
-                }
+            guard let self, !Task.isCancelled else { return }
+            guard self.lyricsLoadGeneration == generation,
+                  self.currentTrackKey == key else { return }
+            self.lyricsLoadTask = nil
+            self.currentLyrics = document
+            self.isLoadingLyrics = false
+            self.showsLoadingState = false
+            if let latestTrack = self.latestTrack,
+               latestTrack.identityKey == key {
+                self.handle(track: latestTrack)
             }
         }
+    }
+
+    private func cancelLyricsLoad() {
+        lyricsLoadTask?.cancel()
+        lyricsLoadTask = nil
+        lyricsLoadGeneration += 1
+        isLoadingLyrics = false
+        showsLoadingState = false
     }
 
     private func forceRefreshLyrics() {

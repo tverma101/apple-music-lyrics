@@ -1,18 +1,16 @@
 import Foundation
 
 /// Apple-only lyrics service backed by Music.app's local URL cache.
-final class LyricsService: @unchecked Sendable {
+actor LyricsService {
     private let provider: AppleMusicCacheLyricsProvider
 
     init(provider: AppleMusicCacheLyricsProvider = AppleMusicCacheLyricsProvider()) {
         self.provider = provider
     }
 
-    func lyrics(for track: TrackInfo) async -> LyricsDocument {
-        // Cache scans can decode several large catalog responses. Keep that
-        // work off the caller's executor, which is normally the main actor.
-        await Task.detached(priority: .userInitiated) { [provider] in
-            provider.lyrics(for: track)
-        }.value
+    func lyrics(for track: TrackInfo) -> LyricsDocument {
+        // Actor isolation keeps large cache scans off the main actor while
+        // preserving task cancellation for rapid track changes.
+        provider.lyrics(for: track) { Task.isCancelled }
     }
 }
