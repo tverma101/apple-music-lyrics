@@ -9,6 +9,10 @@ final class LyricsService: @unchecked Sendable {
     }
 
     func lyrics(for track: TrackInfo) async -> LyricsDocument {
-        provider.lyrics(for: track)
+        // Cache scans can decode several large catalog responses. Keep that
+        // work off the caller's executor, which is normally the main actor.
+        await Task.detached(priority: .userInitiated) { [provider] in
+            provider.lyrics(for: track)
+        }.value
     }
 }

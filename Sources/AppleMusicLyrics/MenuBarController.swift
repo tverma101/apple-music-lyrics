@@ -594,6 +594,11 @@ private final class MenuPlayerView: NSView {
     private var displayedTrackKey: String?
     private var displayedArtworkURL: URL?
     private var artworkTask: URLSessionDataTask?
+    private var showsPauseIcon: Bool?
+    private lazy var placeholderImage = NSImage(
+        systemSymbolName: "music.note",
+        accessibilityDescription: "专辑封面"
+    )?.withSymbolConfiguration(.init(pointSize: 26, weight: .medium))
 
     var onSeek: ((TimeInterval) -> Void)?
     var onPreviousTrack: (() -> Void)?
@@ -795,12 +800,15 @@ private final class MenuPlayerView: NSView {
             button.isEnabled = true
         }
         let isPlaying = track.state == .playing
-        let playPauseToolTip = isPlaying ? "暂停" : "播放"
-        playPauseButton.image = NSImage(
-            systemSymbolName: isPlaying ? "pause.fill" : "play.fill",
-            accessibilityDescription: playPauseToolTip
-        )?.withSymbolConfiguration(.init(pointSize: 19, weight: .semibold))
-        playPauseButton.toolTip = playPauseToolTip
+        if showsPauseIcon != isPlaying {
+            showsPauseIcon = isPlaying
+            let playPauseToolTip = isPlaying ? "暂停" : "播放"
+            playPauseButton.image = NSImage(
+                systemSymbolName: isPlaying ? "pause.fill" : "play.fill",
+                accessibilityDescription: playPauseToolTip
+            )?.withSymbolConfiguration(.init(pointSize: 19, weight: .semibold))
+            playPauseButton.toolTip = playPauseToolTip
+        }
 
         let duration = max(0, track.duration)
         let position = min(duration, max(0, track.position))
@@ -827,10 +835,7 @@ private final class MenuPlayerView: NSView {
     }
 
     private func setArtworkPlaceholder() {
-        artworkView.image = NSImage(
-            systemSymbolName: "music.note",
-            accessibilityDescription: "专辑封面"
-        )?.withSymbolConfiguration(.init(pointSize: 26, weight: .medium))
+        artworkView.image = placeholderImage
         artworkView.contentTintColor = NSColor.secondaryLabelColor.withAlphaComponent(0.62)
         artworkView.layer?.backgroundColor = NSColor.white.withAlphaComponent(0.08).cgColor
     }
@@ -896,7 +901,6 @@ private final class KaraokeStatusTitleView: NSView {
     private struct PreviousLine {
         let text: String
         let segments: [Segment]
-        let prefixLength: Int
         let prefixWidth: CGFloat
         let originX: CGFloat
         let startedAt: CFTimeInterval
@@ -905,19 +909,22 @@ private final class KaraokeStatusTitleView: NSView {
     private static let lineTransitionDuration: CFTimeInterval = 0.33
     private let font = NSFont.menuBarFont(ofSize: 13)
     private var displayText = ""
+    private var displayTextSize: NSSize = .zero
     private var segments: [Segment] = []
-    private var prefixLength = 0
     private var basePosition: TimeInterval = 0
     private var sampledAt: CFTimeInterval = 0
     private var isPlaying = false
     private var displayTimer: Timer?
     private var currentLineID: String?
+    private var displayKey: String?
     private var renderedOriginX: CGFloat?
     private var lastDrawTime: CFTimeInterval = 0
     private var prefixWidth: CGFloat = 0
     private var previousLine: PreviousLine?
     private var activeColor = AppPreferences.menuBarLyricsActiveColor
     private var inactiveColor = AppPreferences.menuBarLyricsInactiveColor
+    private var activeTextCache: [String: NSAttributedString] = [:]
+    private var inactiveTextCache: [String: NSAttributedString] = [:]
 
     override var isFlipped: Bool { true }
 
@@ -940,7 +947,6 @@ private final class KaraokeStatusTitleView: NSView {
                 previousLine = PreviousLine(
                     text: displayText,
                     segments: segments,
-                    prefixLength: prefixLength,
                     prefixWidth: prefixWidth,
                     originX: renderedOriginX ?? horizontalOrigin(
                         textWidth: textWidth,
@@ -967,7 +973,12 @@ private final class KaraokeStatusTitleView: NSView {
         sampledAt = now
         isPlaying = track.state == .playing
 
-        rebuildDisplay(line: line, paused: track.state == .paused, limit: limit)
+        let paused = track.state == .paused
+        let key = "\(line.id)|\(paused)|\(limit)"
+        if displayKey != key {
+            rebuildDisplay(line: line, paused: paused, limit: limit)
+            displayKey = key
+        }
         if isPlaying || previousLine != nil {
             activateTimer()
         } else {
@@ -980,8 +991,10 @@ private final class KaraokeStatusTitleView: NSView {
     func deactivate() {
         stopTimer()
         displayText = ""
+        displayTextSize = .zero
         segments = []
         currentLineID = nil
+        displayKey = nil
         renderedOriginX = nil
         previousLine = nil
     }
@@ -989,6 +1002,8 @@ private final class KaraokeStatusTitleView: NSView {
     func reloadColors() {
         activeColor = AppPreferences.menuBarLyricsActiveColor
         inactiveColor = AppPreferences.menuBarLyricsInactiveColor
+        activeTextCache.removeAll(keepingCapacity: true)
+        inactiveTextCache.removeAll(keepingCapacity: true)
         needsDisplay = true
     }
 
@@ -996,10 +1011,7 @@ private final class KaraokeStatusTitleView: NSView {
         super.draw(dirtyRect)
         guard !displayText.isEmpty else { return }
 
-        let textSize = NSSize(
-            width: measuredWidth(of: displayText),
-            height: measuredHeight(of: displayText)
-        )
+        let textSize = displayTextSize
         let now = CACurrentMediaTime()
         let position = interpolatedPosition(at: now)
         let targetOriginX = horizontalOrigin(
@@ -1020,7 +1032,6 @@ private final class KaraokeStatusTitleView: NSView {
             drawLine(
                 text: previousLine.text,
                 segments: previousLine.segments,
-                prefixLength: previousLine.prefixLength,
                 prefixWidth: previousLine.prefixWidth,
                 position: position,
                 origin: NSPoint(
@@ -1032,7 +1043,6 @@ private final class KaraokeStatusTitleView: NSView {
             drawLine(
                 text: displayText,
                 segments: segments,
-                prefixLength: prefixLength,
                 prefixWidth: prefixWidth,
                 position: position,
                 origin: origin,
@@ -1048,7 +1058,6 @@ private final class KaraokeStatusTitleView: NSView {
             drawLine(
                 text: displayText,
                 segments: segments,
-                prefixLength: prefixLength,
                 prefixWidth: prefixWidth,
                 position: position,
                 origin: origin,
@@ -1060,7 +1069,6 @@ private final class KaraokeStatusTitleView: NSView {
     private func drawLine(
         text: String,
         segments: [Segment],
-        prefixLength: Int,
         prefixWidth: CGFloat,
         position: TimeInterval,
         origin: NSPoint,
@@ -1068,81 +1076,69 @@ private final class KaraokeStatusTitleView: NSView {
     ) {
         guard alpha > 0 else { return }
 
-        let paragraph = NSMutableParagraphStyle()
-        paragraph.lineBreakMode = .byClipping
-        let upcoming = NSAttributedString(
-            string: text,
-            attributes: [
-                .font: font,
-                .foregroundColor: inactiveColor,
-                .paragraphStyle: paragraph
-            ]
-        )
-        let sung = NSAttributedString(
-            string: text,
-            attributes: [
-                .font: font,
-                .foregroundColor: activeColor,
-                .paragraphStyle: paragraph
-            ]
-        )
+        let upcoming = attributedText(text, color: inactiveColor, cache: &inactiveTextCache)
+        let sung = attributedText(text, color: activeColor, cache: &activeTextCache)
 
         NSGraphicsContext.saveGraphicsState()
         NSGraphicsContext.current?.cgContext.setAlpha(alpha)
-        let timedGlyphs = segments.flatMap(\.glyphs)
-        guard !timedGlyphs.isEmpty else {
-            upcoming.draw(at: origin)
-            NSGraphicsContext.restoreGraphicsState()
-            return
-        }
+        upcoming.draw(at: origin)
 
-        if prefixLength > 0 {
-            draw(attributed: upcoming, offset: 0, width: prefixWidth, fraction: 1, at: origin)
-            draw(attributed: sung, offset: 0, width: prefixWidth, fraction: 1, at: origin)
-        }
-        for segment in segments {
-            if segment.glyphs.isEmpty {
-                let duration = max(0.01, segment.end - segment.start)
-                let fraction = min(1, max(0, (position - segment.start) / duration))
-                draw(
-                    attributed: upcoming,
-                    offset: segment.offset,
-                    width: segment.width,
-                    fraction: 1,
-                    at: origin
-                )
-                guard fraction > 0 else { continue }
-                draw(
-                    attributed: sung,
-                    offset: segment.offset,
-                    width: segment.width,
-                    fraction: fraction,
-                    at: origin
-                )
-                continue
+        let hasTimedContent = segments.contains { !$0.glyphs.isEmpty }
+        if hasTimedContent {
+            var highlightedWidth = prefixWidth
+            for segment in segments {
+                if segment.glyphs.isEmpty {
+                    let duration = max(0.01, segment.end - segment.start)
+                    let fraction = min(1, max(0, (position - segment.start) / duration))
+                    highlightedWidth = max(
+                        highlightedWidth,
+                        segment.offset + segment.width * fraction
+                    )
+                    continue
+                }
+                for glyph in segment.glyphs {
+                    let duration = max(0.01, glyph.end - glyph.start)
+                    let fraction = min(1, max(0, (position - glyph.start) / duration))
+                    highlightedWidth = max(
+                        highlightedWidth,
+                        glyph.offset + glyph.width * fraction
+                    )
+                }
             }
-
-            for glyph in segment.glyphs {
-                let duration = max(0.01, glyph.end - glyph.start)
-                let fraction = min(1, max(0, (position - glyph.start) / duration))
-                draw(
-                    attributed: upcoming,
-                    offset: glyph.offset,
-                    width: glyph.width,
-                    fraction: 1,
-                    at: origin
-                )
-                guard fraction > 0 else { continue }
+            if highlightedWidth > 0 {
                 draw(
                     attributed: sung,
-                    offset: glyph.offset,
-                    width: glyph.width,
-                    fraction: fraction,
+                    offset: 0,
+                    width: highlightedWidth,
+                    fraction: 1,
                     at: origin
                 )
             }
         }
         NSGraphicsContext.restoreGraphicsState()
+    }
+
+    private func attributedText(
+        _ text: String,
+        color: NSColor,
+        cache: inout [String: NSAttributedString]
+    ) -> NSAttributedString {
+        if let cached = cache[text] { return cached }
+        if cache.count > 4 {
+            cache.removeAll(keepingCapacity: true)
+        }
+        let paragraph = NSMutableParagraphStyle()
+        paragraph.lineBreakMode = .byClipping
+        let attributed = NSAttributedString(
+            string: text,
+            attributes: [
+                .font: font,
+                .foregroundColor: color,
+                .paragraphStyle: paragraph
+            ]
+        )
+        cache[text] = attributed
+        return attributed
     }
 
     private func draw(
@@ -1270,6 +1266,10 @@ private final class KaraokeStatusTitleView: NSView {
         }
 
         displayText = result as String
+        displayTextSize = NSSize(
+            width: measuredWidth(of: displayText),
+            height: measuredHeight(of: displayText)
+        )
         let metrics = NSAttributedString(
             string: displayText,
             attributes: [.font: font]
@@ -1293,7 +1293,7 @@ private final class KaraokeStatusTitleView: NSView {
                 )
             )
         }
-        prefixLength = (prefix as NSString).length
+        let prefixLength = (prefix as NSString).length
         prefixWidth = prefixLength > 0
             ? metrics.attributedSubstring(
                 from: NSRange(location: 0, length: prefixLength)

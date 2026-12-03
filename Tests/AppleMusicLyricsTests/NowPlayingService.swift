@@ -1,4 +1,5 @@
 import AppKit
+@testable import AppleMusicLyrics
 
 /// Polls Music.app for the currently playing track via AppleScript.
 final class NowPlayingService: @unchecked Sendable {

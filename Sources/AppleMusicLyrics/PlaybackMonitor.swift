@@ -11,7 +11,9 @@ final class PlaybackMonitor {
         case failure(Error)
     }
 
-    private static let sampleInterval: TimeInterval = 0.25
+    private static let playingSampleInterval: TimeInterval = 0.25
+    private static let idleSampleInterval: TimeInterval = 1
+    private static let musicNotRunningSampleInterval: TimeInterval = 2
     private static let helperName = "AppleMusicLyricsPlaybackHelper"
 
     private struct HelperResponse: Decodable {
@@ -32,6 +34,7 @@ final class PlaybackMonitor {
     private var responseBuffer = Data()
     private var requestStartedAt: CFTimeInterval?
     private var isStopping = false
+    private var sampleInterval: TimeInterval = 0.25
 
     var onUpdate: ((Update) -> Void)?
 
@@ -40,16 +43,7 @@ final class PlaybackMonitor {
         isStopping = false
         startHelperIfNeeded()
 
-        let timer = Timer(timeInterval: Self.sampleInterval, repeats: true) { [weak self] _ in
-            self?.sampleNow()
-        }
-        timer.tolerance = 0.04
-        self.timer = timer
-
-        // Menu tracking switches the main run loop out of its default mode.
-        // Sampling through the helper is asynchronous, so keep it active while
-        // the status menu is open to update its playback controls and lyrics.
-        RunLoop.main.add(timer, forMode: .common)
+        scheduleTimer(interval: Self.playingSampleInterval)
         sampleNow()
     }
 
@@ -134,6 +128,7 @@ final class PlaybackMonitor {
     }
 
     private func deliver(_ response: HelperResponse) {
+        updateCadence(for: response)
         switch response.kind {
         case "track":
             guard let title = response.title,
@@ -161,6 +156,42 @@ final class PlaybackMonitor {
         default:
             onUpdate?(.failure(PlaybackMonitorError.helper(response.error ?? "Unknown helper error")))
         }
+    }
+
+    private func updateCadence(for response: HelperResponse) {
+        // Position interpolation only needs frequent authoritative samples
+        // during playback. Idle states still update quickly enough for external
+        // control changes without running AppleScript four times per second.
+        let interval: TimeInterval
+        switch response.kind {
+        case "track":
+            interval = response.state.flatMap(PlayerState.init(appleScriptValue:)) == .playing
+                ? Self.playingSampleInterval
+                : Self.idleSampleInterval
+        case "stopped":
+            interval = Self.idleSampleInterval
+        case "musicNotRunning":
+            interval = Self.musicNotRunningSampleInterval
+        default:
+            interval = Self.idleSampleInterval
+        }
+        scheduleTimer(interval: interval)
+    }
+
+    private func scheduleTimer(interval: TimeInterval) {
+        guard timer == nil || abs(sampleInterval - interval) > 0.001 else { return }
+        sampleInterval = interval
+        timer?.invalidate()
+        let timer = Timer(timeInterval: interval, repeats: true) { [weak self] _ in
+            self?.sampleNow()
+        }
+        timer.tolerance = min(0.1, interval * 0.16)
+        self.timer = timer
+
+        // Menu tracking switches the main run loop out of its default mode.
+        // Sampling through the helper is asynchronous, so keep it active while
+        // the status menu is open to update its playback controls and lyrics.
+        RunLoop.main.add(timer, forMode: .common)
     }
 
     private var helperURL: URL? {

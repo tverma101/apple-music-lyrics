@@ -916,7 +916,8 @@ private final class LyricsCanvasView: NSView {
     private var lineHeights: [CGFloat] = []
     private var geometryWidth: CGFloat = 0
     private var geometryScale: CGFloat = 0
-    private var geometryLinesID: [String] = []
+    private var geometryLinesVersion = -1
+    private var linesVersion = 0
 
     private lazy var displayLink = DisplayLinkDriver { [weak self] in
         self?.updateLayerPresentation()
@@ -1032,7 +1033,6 @@ private final class LyricsCanvasView: NSView {
             // The next playback update or resize delegate callback performs it.
             geometryWidth = 0
             geometryScale = 0
-            geometryLinesID = []
         }
     }
 
@@ -1044,6 +1044,7 @@ private final class LyricsCanvasView: NSView {
         updateClock(track)
         activeIndex = document.lineIndex(at: track.position)
         if changed {
+            linesVersion += 1
             invalidateGeometry()
         }
         rebuildLayersIfNeeded()
@@ -1093,7 +1094,6 @@ private final class LyricsCanvasView: NSView {
     func invalidateGeometry() {
         geometryWidth = 0
         geometryScale = 0
-        geometryLinesID = []
         if !isLiveResizing {
             rebuildLayersIfNeeded()
             updateLayerPresentation(animateLineChange: false)
@@ -1189,15 +1189,14 @@ private final class LyricsCanvasView: NSView {
     }
 
     private func rebuildLayersIfNeeded() {
-        let ids = lines.map(\.id)
         let scale = typographyScale
         guard abs(geometryWidth - layoutSize.width) > 0.5
                 || abs(geometryScale - scale) > 0.01
-                || geometryLinesID != ids else { return }
+                || geometryLinesVersion != linesVersion else { return }
 
         geometryWidth = layoutSize.width
         geometryScale = scale
-        geometryLinesID = ids
+        geometryLinesVersion = linesVersion
         let width = contentWidth
         var cursor: CGFloat = 0
         lineCenters = []

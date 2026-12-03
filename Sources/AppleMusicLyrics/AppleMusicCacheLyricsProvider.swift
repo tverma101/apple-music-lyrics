@@ -9,7 +9,6 @@ final class AppleMusicCacheLyricsProvider: @unchecked Sendable {
     private let preferredLanguages: [String]
     private let maximumCandidates = 160
     private let logger = DiagnosticLogger.shared
-    private let metadataMatcher = TrackMetadataMatcher()
 
     init(
         fileManager: FileManager = .default,
@@ -32,6 +31,8 @@ final class AppleMusicCacheLyricsProvider: @unchecked Sendable {
         var songsExamined = 0
         var decodeFailures = 0
 
+        let metadataMatcher = TrackMetadataMatcher(track: track)
+        let decoder = JSONDecoder()
         let candidates = candidates()
         logger.info(
             "Lyrics lookup started; track=\(track.displayName); duration=\(Int(track.duration.rounded())); "
@@ -42,7 +43,7 @@ final class AppleMusicCacheLyricsProvider: @unchecked Sendable {
                 continue
             }
             readableCandidates += 1
-            guard let response = try? JSONDecoder().decode(CatalogResponse.self, from: data) else {
+            guard let response = try? decoder.decode(CatalogResponse.self, from: data) else {
                 decodeFailures += 1
                 continue
             }
@@ -51,7 +52,7 @@ final class AppleMusicCacheLyricsProvider: @unchecked Sendable {
             for song in response.data {
                 songsExamined += 1
                 guard song.relationships?.syllableLyrics?.data.first?.attributes.ttmlLocalizations != nil,
-                      let match = metadataMatcher.match(song.attributes, to: track) else {
+                      let match = metadataMatcher.match(song.attributes) else {
                     continue
                 }
                 if best == nil || match.score > best!.match.score {
@@ -332,28 +333,37 @@ private struct TrackMetadataMatch {
 }
 
 private struct TrackMetadataMatcher {
-    func match(_ song: CatalogSongAttributes, to track: TrackInfo) -> TrackMetadataMatch? {
-        let wantedTitle = ComparableMetadataText(track.title)
+    private let wantedTitle: ComparableMetadataText
+    private let wantedArtist: ComparableMetadataText
+    private let wantedAlbum: ComparableMetadataText
+    private let trackDuration: TimeInterval
+
+    init(track: TrackInfo) {
+        wantedTitle = ComparableMetadataText(track.title)
+        wantedArtist = ComparableMetadataText(track.artist)
+        wantedAlbum = ComparableMetadataText(track.album)
+        trackDuration = track.duration
+    }
+
+    func match(_ song: CatalogSongAttributes) -> TrackMetadataMatch? {
         let candidateTitle = ComparableMetadataText(song.name)
         let titleMatch = wantedTitle.match(candidateTitle)
         guard titleMatch != .none else { return nil }
 
         let durationDifference: TimeInterval? = {
-            guard track.duration > 0,
+            guard trackDuration > 0,
                   let duration = song.durationInMillis,
                   duration > 0 else { return nil }
-            return abs(Double(duration) / 1000 - track.duration)
+            return abs(Double(duration) / 1000 - trackDuration)
         }()
         if let durationDifference, durationDifference > 12 { return nil }
 
-        let wantedArtist = ComparableMetadataText(track.artist)
         let candidateArtist = ComparableMetadataText(song.artistName)
         let artistMatch = wantedArtist.match(candidateArtist)
         let artistMissing = wantedArtist.isEmpty || candidateArtist.isEmpty
         let localizedArtist = wantedArtist.usesDifferentWritingSystem(from: candidateArtist)
         let artistIsTrusted = artistMatch.isStrongIdentity
 
-        let wantedAlbum = ComparableMetadataText(track.album)
         let candidateAlbum = ComparableMetadataText(song.albumName ?? "")
         let albumMatch = wantedAlbum.match(candidateAlbum)
         let albumIsTrusted = albumMatch.isStrongIdentity
