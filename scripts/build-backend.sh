@@ -5,9 +5,21 @@ ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 OUT="$ROOT/.build/rust"
 export MACOSX_DEPLOYMENT_TARGET=13.0
 
-if ! command -v cargo >/dev/null; then
-  echo "A Rust toolchain with Cargo is required to build Apple Music Lyrics." >&2
-  exit 1
+if command -v cargo >/dev/null; then
+  CARGO=(cargo)
+else
+  CARGO=()
+  for CANDIDATE in "$HOME"/.rustup/toolchains/stable-*/bin/cargo; do
+    if [[ -x "$CANDIDATE" ]]; then
+      CARGO=("$CANDIDATE")
+      export PATH="$(dirname "$CANDIDATE"):$PATH"
+      break
+    fi
+  done
+  if [[ ${#CARGO[@]} -eq 0 ]]; then
+    echo "A Rust toolchain with Cargo is required to build Apple Music Lyrics." >&2
+    exit 1
+  fi
 fi
 
 if [[ "${UNIVERSAL:-0}" == "1" ]]; then
@@ -22,7 +34,7 @@ fi
 
 LIBRARIES=()
 for TARGET in "${TARGETS[@]}"; do
-  cargo build --manifest-path "$ROOT/Backend/Cargo.toml" --locked --release --target-dir "$OUT" --target "$TARGET"
+  "${CARGO[@]}" build --manifest-path "$ROOT/Backend/Cargo.toml" --locked --release --target-dir "$OUT" --target "$TARGET"
   LIBRARIES+=("$OUT/$TARGET/release/liblyrics_backend.a")
 done
 

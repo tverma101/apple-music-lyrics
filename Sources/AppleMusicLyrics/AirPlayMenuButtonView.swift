@@ -152,14 +152,29 @@ private struct AirPlayOutputRow: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 4) {
-            Toggle(isOn: Binding(get: { device.selected }, set: select)) {
-                Label(displayName, systemImage: symbol)
-                    .lineLimit(1)
-                    .truncationMode(.middle)
+            Button {
+                select(!device.selected)
+            } label: {
+                HStack(spacing: 7) {
+                    Image(systemName: "checkmark")
+                        .font(.system(size: 11, weight: .semibold))
+                        .opacity(device.selected ? 1 : 0)
+                        .frame(width: 12)
+                    Image(systemName: symbol)
+                        .frame(width: 18)
+                    Text(displayName)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                    Spacer(minLength: 0)
+                }
+                .foregroundStyle(device.available ? .primary : .secondary)
+                .contentShape(Rectangle())
             }
-            .toggleStyle(.checkbox)
+            .buttonStyle(.plain)
             .disabled(!device.available || (device.selected && !canDeselect))
             .help(device.available ? displayName : "\(displayName) is unavailable")
+            .accessibilityLabel(displayName)
+            .accessibilityValue(device.selected ? "Selected" : "Not selected")
 
             if device.selected, device.available, let volume = device.volume {
                 Slider(value: Binding(
@@ -183,7 +198,8 @@ private struct AirPlayOutputRow: View {
                 }
                 .labelsHidden()
                 .controlSize(.small)
-                .padding(.leading, 28)
+                .frame(width: 136)
+                .padding(.leading, 37)
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)

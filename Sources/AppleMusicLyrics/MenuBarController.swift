@@ -915,11 +915,11 @@ private final class MenuPlayerView: NSView {
     var onOpenMusic: (() -> Void)?
 
     override var intrinsicContentSize: NSSize {
-        NSSize(width: 410, height: 126)
+        NSSize(width: 360, height: 126)
     }
 
     init() {
-        super.init(frame: NSRect(x: 0, y: 0, width: 410, height: 126))
+        super.init(frame: NSRect(x: 0, y: 0, width: 360, height: 126))
         configure()
         update(track: nil, message: "Not Playing")
     }

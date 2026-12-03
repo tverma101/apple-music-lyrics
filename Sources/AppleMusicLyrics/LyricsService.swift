@@ -29,7 +29,7 @@ final class LyricsService: @unchecked Sendable {
             logger.info("Lyrics source: user file; track=\(track.displayName)")
             document = userDocument
         } else {
-            let appleDocument = provider.lyrics(for: track)
+            let appleDocument = provider.lyrics(for: track) { Task.isCancelled }
             if !appleDocument.lines.isEmpty || !(appleDocument.plainText ?? "").isEmpty {
                 logger.info("Lyrics source: \(appleDocument.source); track=\(track.displayName)")
                 document = appleDocument
