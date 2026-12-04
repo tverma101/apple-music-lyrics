@@ -1,211 +1,211 @@
+import AppKit
 import SwiftUI
 
-/// Controls the outputs owned by Music, whose audio does not play in this app.
+/// Music-style output control. The button stays small in the player chrome;
+/// choosing outputs uses a real menu anchored at the click instead of a large
+/// custom panel.
 struct AirPlayMenuButton: View {
     @ObservedObject var model: ImmersiveLyricsModel
-
-    @State private var devices: [MusicAirPlayDevice]?
-    @State private var errorMessage: String?
-    @State private var isUpdating = false
-    @State private var revision = 0
+    @State private var devices: [MusicAirPlayDevice] = []
+    @State private var loading = false
 
     var body: some View {
-        let remoteOutput = devices?.contains { $0.selected && !$0.isComputer } == true
+        let remoteOutput = devices.contains { $0.selected && !$0.isComputer }
         Button {
-            model.isAirPlayPickerOpen.toggle()
+            openMenu()
         } label: {
             Image(systemName: "airplayaudio")
                 .font(.system(size: 14, weight: .semibold))
                 .foregroundStyle(remoteOutput ? Color.accentColor : .white.opacity(0.85))
-                .frame(width: 28, height: 28)
+                .frame(width: 24, height: 24)
                 .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
         .help("AirPlay")
         .accessibilityLabel("AirPlay")
         .accessibilityValue(remoteOutput ? "External output selected" : "")
-        .popover(isPresented: $model.isAirPlayPickerOpen, arrowEdge: .top) {
-            picker
-        }
-        .task(id: model.isAirPlayPickerOpen) {
-            let isOpen = model.isAirPlayPickerOpen
-            await refresh(maxAge: isOpen ? 0 : 10)
-            guard isOpen else { return }
-            while !Task.isCancelled {
-                do { try await Task.sleep(nanoseconds: 4_000_000_000) }
-                catch { return }
-                await refresh(maxAge: 0)
-            }
+        .task {
+            await refresh(maxAge: 10)
         }
     }
 
-    private var picker: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            HStack {
-                Text("Playback Outputs")
-                    .font(.headline)
-                Spacer()
-                if isUpdating {
-                    ProgressView()
-                        .controlSize(.small)
-                        .accessibilityLabel("Updating outputs")
-                }
-            }
-
-            if let errorMessage {
-                Text(errorMessage)
-                    .font(.callout)
-                    .foregroundStyle(.secondary)
-                    .fixedSize(horizontal: false, vertical: true)
-            }
-
-            if let devices, !devices.isEmpty {
-                let selectedCount = devices.filter(\.selected).count
-                ViewThatFits(in: .vertical) {
-                    outputRows(devices, selectedCount: selectedCount)
-                    ScrollView {
-                        outputRows(devices, selectedCount: selectedCount)
-                    }
-                    .frame(height: 260)
-                }
-                .frame(maxHeight: 260)
-                .disabled(isUpdating)
-            } else if errorMessage == nil {
-                if devices == nil {
-                    ProgressView("Finding available outputs…")
-                        .controlSize(.small)
-                } else {
-                    Text("No audio outputs found.")
-                        .foregroundStyle(.secondary)
-                }
-            }
-
-            Divider()
-            Button("Open Music") {
-                model.isAirPlayPickerOpen = false
-                model.openMusic()
-            }
-            .controlSize(.small)
-        }
-        .padding(14)
-        .frame(width: 290, alignment: .leading)
-    }
-
-    private func outputRows(_ devices: [MusicAirPlayDevice], selectedCount: Int) -> some View {
-        VStack(spacing: 9) {
-            ForEach(devices) { device in
-                AirPlayOutputRow(
-                    device: device,
-                    canDeselect: selectedCount > 1,
-                    select: { selected in
-                        update { try await model.setAirPlayDeviceSelected(id: device.id, selected: selected) }
-                    },
-                    setVolume: { volume in
-                        update { try await model.setAirPlayDeviceVolume(id: device.id, volume: volume) }
-                    }
-                )
-            }
+    private func openMenu() {
+        Task { @MainActor in
+            await refresh(maxAge: 0)
+            AirPlayNativeMenuController.show(model: model, devices: devices)
+            await refresh(maxAge: 0)
         }
     }
 
     private func refresh(maxAge: TimeInterval) async {
-        guard !Task.isCancelled, !isUpdating else { return }
-        let requestedRevision = revision
+        guard !loading else { return }
+        loading = true
+        defer { loading = false }
         do {
-            let fresh = try await model.fetchAirPlayDevices(maxAge: maxAge)
-            guard !Task.isCancelled, revision == requestedRevision else { return }
-            if devices != fresh { devices = fresh }
-            errorMessage = nil
+            devices = try await model.fetchAirPlayDevices(maxAge: maxAge)
         } catch {
-            guard !Task.isCancelled, revision == requestedRevision else { return }
-            devices = nil
-            errorMessage = error is MusicExtrasService.AirPlayError
-                ? error.localizedDescription : "Couldn’t read Music’s outputs."
-        }
-    }
-
-    private func update(_ operation: @escaping () async throws -> [MusicAirPlayDevice]) {
-        guard !isUpdating else { return }
-        isUpdating = true
-        revision &+= 1
-        errorMessage = nil
-        Task { @MainActor in
-            defer { isUpdating = false }
-            do {
-                devices = try await operation()
-            } catch {
-                errorMessage = "Music couldn’t apply the change."
-            }
+            devices = []
         }
     }
 }
 
-private struct AirPlayOutputRow: View {
-    let device: MusicAirPlayDevice
-    let canDeselect: Bool
-    let select: (Bool) -> Void
-    let setVolume: (Int) -> Void
-    @State private var volumeWhileEditing: Double?
+@MainActor
+private final class AirPlayNativeMenuController: NSObject, NSMenuDelegate {
+    private static var active: AirPlayNativeMenuController?
 
-    private static let computerName = Host.current().localizedName ?? "This Mac"
-    private var displayName: String { device.isComputer ? Self.computerName : device.name }
+    private unowned let model: ImmersiveLyricsModel
+    private var devices: [MusicAirPlayDevice]
 
-    var body: some View {
-        VStack(alignment: .leading, spacing: 4) {
-            Button {
-                select(!device.selected)
-            } label: {
-                HStack(spacing: 7) {
-                    Image(systemName: "checkmark")
-                        .font(.system(size: 11, weight: .semibold))
-                        .opacity(device.selected ? 1 : 0)
-                        .frame(width: 12)
-                    Image(systemName: symbol)
-                        .frame(width: 18)
-                    Text(displayName)
-                        .lineLimit(1)
-                        .truncationMode(.middle)
-                    Spacer(minLength: 0)
-                }
-                .foregroundStyle(device.available ? .primary : .secondary)
-                .contentShape(Rectangle())
-            }
-            .buttonStyle(.plain)
-            .disabled(!device.available || (device.selected && !canDeselect))
-            .help(device.available ? displayName : "\(displayName) is unavailable")
-            .accessibilityLabel(displayName)
-            .accessibilityValue(device.selected ? "Selected" : "Not selected")
-
-            if device.selected, device.available, let volume = device.volume {
-                Slider(value: Binding(
-                    get: { volumeWhileEditing ?? Double(volume) },
-                    set: { value in
-                        if volumeWhileEditing != nil {
-                            volumeWhileEditing = value
-                        } else {
-                            setVolume(Int(value))
-                        }
-                    }
-                ), in: 0...100, step: 1) {
-                    Text("Volume for \(displayName)")
-                } onEditingChanged: { editing in
-                    if editing {
-                        volumeWhileEditing = Double(volume)
-                    } else if let edited = volumeWhileEditing {
-                        volumeWhileEditing = nil
-                        if Int(edited) != volume { setVolume(Int(edited)) }
-                    }
-                }
-                .labelsHidden()
-                .controlSize(.small)
-                .frame(width: 136)
-                .padding(.leading, 37)
-            }
-        }
-        .frame(maxWidth: .infinity, alignment: .leading)
+    init(model: ImmersiveLyricsModel, devices: [MusicAirPlayDevice]) {
+        self.model = model
+        self.devices = devices
     }
 
-    private var symbol: String {
+    static func show(model: ImmersiveLyricsModel, devices: [MusicAirPlayDevice]) {
+        let controller = AirPlayNativeMenuController(model: model, devices: devices)
+        active = controller
+        controller.show()
+        active = nil
+    }
+
+    private func show() {
+        let menu = makeMenu()
+        model.isAirPlayPickerOpen = true
+        if let anchor = makeAnchor() {
+            menu.popUp(positioning: nil, at: .zero, in: anchor)
+            anchor.removeFromSuperview()
+        } else {
+            menu.popUp(positioning: nil, at: NSEvent.mouseLocation, in: nil)
+        }
+        model.isAirPlayPickerOpen = false
+    }
+
+    private func makeAnchor() -> NSView? {
+        guard let event = NSApp.currentEvent,
+              let window = event.window,
+              let content = window.contentView else { return nil }
+        let point = content.convert(event.locationInWindow, from: nil)
+        let anchor = NSView(frame: NSRect(x: point.x - 2, y: point.y - 3, width: 2, height: 2))
+        content.addSubview(anchor)
+        return anchor
+    }
+
+    func menuDidClose(_ menu: NSMenu) {
+        model.isAirPlayPickerOpen = false
+    }
+
+    private func makeMenu() -> NSMenu {
+        let menu = NSMenu()
+        menu.delegate = self
+        menu.autoenablesItems = false
+        menu.appearance = NSAppearance(named: .darkAqua)
+
+        guard !devices.isEmpty else {
+            let item = NSMenuItem(title: "Music isn’t running", action: nil, keyEquivalent: "")
+            item.isEnabled = false
+            menu.addItem(item)
+            return menu
+        }
+
+        let selectedCount = devices.filter(\.selected).count
+        for device in devices {
+            let item = NSMenuItem()
+            item.view = AirPlayOutputMenuItemView(
+                device: device,
+                canDeselect: selectedCount > 1,
+                toggle: { [weak self] in self?.toggle(device) },
+                volume: { [weak self] volume in self?.setVolume(volume, for: device) }
+            )
+            menu.addItem(item)
+        }
+        return menu
+    }
+
+    private func toggle(_ device: MusicAirPlayDevice) {
+        Task.detached { [model] in
+            _ = try? await model.setAirPlayDeviceSelected(id: device.id, selected: !device.selected)
+        }
+    }
+
+    private func setVolume(_ volume: Int, for device: MusicAirPlayDevice) {
+        Task.detached { [model] in
+            _ = try? await model.setAirPlayDeviceVolume(id: device.id, volume: volume)
+        }
+    }
+}
+
+/// One output row in the native menu: tick box, device icon/name, and a
+/// compact volume slider only while that output is selected.
+private final class AirPlayOutputMenuItemView: NSView {
+    private let checkbox = NSButton(checkboxWithTitle: "", target: nil, action: nil)
+    private let iconView = NSImageView()
+    private let nameLabel = NSTextField(labelWithString: "")
+    private var volumeSlider: NSSlider?
+
+    init(
+        device: MusicAirPlayDevice,
+        canDeselect: Bool,
+        toggle: @escaping () -> Void,
+        volume: @escaping (Int) -> Void
+    ) {
+        self.toggle = toggle
+        self.volume = volume
+        super.init(frame: NSRect(x: 0, y: 0, width: 224, height: device.selected && device.volume != nil ? 51 : 28))
+
+        checkbox.state = device.selected ? .on : .off
+        checkbox.controlSize = .small
+        checkbox.target = self
+        checkbox.action = #selector(toggleOutput)
+        checkbox.isEnabled = device.available && (!device.selected || canDeselect)
+        checkbox.frame = NSRect(x: 10, y: bounds.height - 22, width: 16, height: 16)
+
+        iconView.image = NSImage(
+            systemSymbolName: AirPlayMenuButtonPresenter.symbol(for: device),
+            accessibilityDescription: nil
+        )?.withSymbolConfiguration(.init(pointSize: 12, weight: .regular))
+        iconView.contentTintColor = device.available ? .labelColor : .disabledControlTextColor
+        iconView.frame = NSRect(x: 35, y: bounds.height - 21, width: 15, height: 15)
+
+        nameLabel.stringValue = AirPlayMenuButtonPresenter.displayName(device)
+        nameLabel.font = .menuFont(ofSize: 13)
+        nameLabel.textColor = device.available ? .labelColor : .disabledControlTextColor
+        nameLabel.lineBreakMode = .byTruncatingTail
+        nameLabel.frame = NSRect(x: 56, y: bounds.height - 23, width: 158, height: 18)
+
+        addSubview(checkbox)
+        addSubview(iconView)
+        addSubview(nameLabel)
+
+        if device.selected, device.available, let deviceVolume = device.volume {
+            let slider = NSSlider(value: Double(deviceVolume), minValue: 0, maxValue: 100, target: self, action: #selector(changeVolume))
+            slider.controlSize = .small
+            slider.isContinuous = false
+            slider.frame = NSRect(x: 56, y: 4, width: 136, height: 20)
+            volumeSlider = slider
+            addSubview(slider)
+        }
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) { fatalError("init(coder:) is not supported") }
+
+    private var toggle: () -> Void
+    private var volume: (Int) -> Void
+
+    @objc private func toggleOutput() { toggle() }
+
+    @objc private func changeVolume() {
+        guard let volumeSlider else { return }
+        volume(Int(volumeSlider.doubleValue.rounded()))
+    }
+}
+
+private enum AirPlayMenuButtonPresenter {
+    static func displayName(_ device: MusicAirPlayDevice) -> String {
+        device.isComputer ? Host.current().localizedName ?? "This Mac" : device.name
+    }
+
+    static func symbol(for device: MusicAirPlayDevice) -> String {
         switch device.kind {
         case "computer": return "laptopcomputer"
         case "homepod": return "homepod.fill"

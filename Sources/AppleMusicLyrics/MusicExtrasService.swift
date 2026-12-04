@@ -298,9 +298,41 @@ final class MusicExtrasService: @unchecked Sendable {
         run("tell application \"Music\" to set song repeat to \(mode.rawValue)")
     }
 
+    private let volumeStateLock = NSLock()
+    private var pendingVolume: Int?
+    private var volumeWriteRunning = false
+
+    /// Volume drags produce many values. The drag updates the newest pending
+    /// value synchronously, so a blocking AppleScript write cannot build a
+    /// backlog of stale positions behind the user's finger.
     func setVolume(_ volume: Double) {
         let clamped = Int(max(0, min(100, volume)).rounded())
-        run("tell application \"Music\" to set sound volume to \(clamped)")
+        volumeStateLock.lock()
+        pendingVolume = clamped
+        let shouldStart = !volumeWriteRunning
+        if shouldStart { volumeWriteRunning = true }
+        volumeStateLock.unlock()
+
+        guard shouldStart else { return }
+        queue.async { [self] in
+            writePendingVolumes()
+        }
+    }
+
+    private func writePendingVolumes() {
+        while true {
+            volumeStateLock.lock()
+            guard let volume = pendingVolume else {
+                volumeWriteRunning = false
+                volumeStateLock.unlock()
+                return
+            }
+            pendingVolume = nil
+            volumeStateLock.unlock()
+
+            guard Self.isMusicRunning else { continue }
+            _ = AppleScriptRunner.run("tell application \"Music\" to set sound volume to \(volume)")
+        }
     }
 
     func setFavorited(_ favorited: Bool) {

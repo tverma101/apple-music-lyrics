@@ -121,6 +121,7 @@ final class ImmersiveLyricsModel: ObservableObject {
     @Published private(set) var manualScrollOffset: CGFloat = 0
     @Published private(set) var isUserScrolling = false
     var isScrubbing = false
+    var isAdjustingVolume = false
     @Published var isAirPlayPickerOpen = false {
         didSet {
             if isAirPlayPickerOpen {
@@ -432,6 +433,14 @@ final class ImmersiveLyricsModel: ObservableObject {
         extrasService.setRepeat(extras.repeatMode)
     }
 
+    /// Dragging the volume control updates only the local control. Music is
+    /// written once on commit; otherwise every pointer movement becomes an
+    /// AppleScript transaction.
+    func previewVolume(_ volume: Double) {
+        holdExtras()
+        extras.volume = volume
+    }
+
     func setVolume(_ volume: Double) {
         holdExtras()
         extras.volume = volume
@@ -446,15 +455,15 @@ final class ImmersiveLyricsModel: ObservableObject {
 
     func openMusic() { extrasService.activateMusic() }
 
-    func fetchAirPlayDevices(maxAge: TimeInterval) async throws -> [MusicAirPlayDevice] {
+    nonisolated func fetchAirPlayDevices(maxAge: TimeInterval) async throws -> [MusicAirPlayDevice] {
         try await extrasService.fetchAirPlayDevices(maxAge: maxAge)
     }
 
-    func setAirPlayDeviceSelected(id: Int32, selected: Bool) async throws -> [MusicAirPlayDevice] {
+    nonisolated func setAirPlayDeviceSelected(id: Int32, selected: Bool) async throws -> [MusicAirPlayDevice] {
         try await extrasService.setAirPlayDeviceSelected(id: id, selected: selected)
     }
 
-    func setAirPlayDeviceVolume(id: Int32, volume: Int) async throws -> [MusicAirPlayDevice] {
+    nonisolated func setAirPlayDeviceVolume(id: Int32, volume: Int) async throws -> [MusicAirPlayDevice] {
         try await extrasService.setAirPlayDeviceVolume(id: id, volume: volume)
     }
 
@@ -595,7 +604,7 @@ final class ImmersiveLyricsModel: ObservableObject {
             MainActor.assumeIsolated {
                 guard let self else { return }
                 self.chromeHideWork = nil
-                guard self.isActive, !self.isScrubbing, !self.isAirPlayPickerOpen else { return }
+                guard self.isActive, !self.isScrubbing, !self.isAdjustingVolume, !self.isAirPlayPickerOpen else { return }
                 let remaining = self.chromeHideDeadline - CACurrentMediaTime()
                 if remaining > 0 {
                     self.scheduleChromeHide(after: remaining)
