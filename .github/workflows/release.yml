@@ -46,8 +46,14 @@ jobs:
           swift --version
           xcrun --sdk macosx --show-sdk-version
 
+      - name: Prepare Rust targets
+        run: rustup target add aarch64-apple-darwin x86_64-apple-darwin
+
       - name: Run tests
-        run: swift test
+        run: |
+          cargo test --locked --manifest-path Backend/Cargo.toml --target-dir .build/rust
+          ./scripts/build-backend.sh
+          swift test
 
       - name: Build release artifacts
         env:

@@ -397,6 +397,48 @@ private struct MenuBarExportSettingsPane: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 18) {
+            SettingsCard(title: L("菜单栏歌词", "Menu Bar Lyrics")) {
+                VStack(spacing: 12) {
+                    SettingsToggleRow(
+                        title: L("在菜单栏显示歌词", "Show Lyrics in Menu Bar"),
+                        isOn: Binding(
+                            get: { state.menuBarLyricsVisible },
+                            set: { state.setMenuBarLyricsVisible($0) }
+                        )
+                    )
+
+                    HStack {
+                        Text(L("歌词语言", "Lyrics Language"))
+                        Spacer()
+                        Picker(
+                            "",
+                            selection: Binding(
+                                get: { state.menuBarLyricsLanguage },
+                                set: { state.setMenuBarLyricsLanguage($0) }
+                            )
+                        ) {
+                            Text(MenuBarLyricsMode.english.title).tag(MenuBarLyricsMode.english)
+                            Text(MenuBarLyricsMode.original.title).tag(MenuBarLyricsMode.original)
+                        }
+                        .pickerStyle(.menu)
+                        .labelsHidden()
+                        .frame(width: 260)
+                        .disabled(!state.menuBarLyricsVisible)
+                    }
+
+                    Divider()
+
+                    SettingsToggleRow(
+                        title: L("逐字高亮动画（更耗电）", "Animate Word Sweep (Uses More CPU)"),
+                        isOn: Binding(
+                            get: { state.menuBarLyricsSweep },
+                            set: { state.setMenuBarLyricsSweep($0) }
+                        )
+                    )
+                    .disabled(!state.menuBarLyricsVisible)
+                }
+            }
+
             SettingsCard(title: L("菜单栏卡拉 OK 歌词颜色", "Menu Bar Karaoke Colors")) {
                 VStack(spacing: 12) {
                     HStack {

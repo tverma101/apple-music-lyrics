@@ -101,6 +101,9 @@ final class AppUIState: ObservableObject {
     )
     @Published var menuBarActiveColor: Color = Color(nsColor: AppPreferences.menuBarLyricsActiveColor)
     @Published var menuBarInactiveColor: Color = Color(nsColor: AppPreferences.menuBarLyricsInactiveColor)
+    @Published var menuBarLyricsVisible: Bool = AppPreferences.menuBarLyricsVisible
+    @Published var menuBarLyricsLanguage: MenuBarLyricsMode = AppPreferences.menuBarLyricsLanguage
+    @Published var menuBarLyricsSweep: Bool = AppPreferences.menuBarLyricsSweep
 
     @Published var exportIncludeTranslation: Bool = AppPreferences.exportIncludeTranslation
     @Published var exportIncludeTransliteration: Bool = AppPreferences.exportIncludeTransliteration
@@ -116,6 +119,7 @@ final class AppUIState: ObservableObject {
     var onFloatingSupplementaryChanged: (() -> Void)?
     var onFloatingStyleChanged: (() -> Void)?
     var onMenuBarColorsChanged: (() -> Void)?
+    var onMenuBarPresentationChanged: (() -> Void)?
 
     var onPreviousTrack: (() -> Void)?
     var onTogglePlayPause: (() -> Void)?
@@ -300,6 +304,25 @@ final class AppUIState: ObservableObject {
         floatingActiveColor = Color(nsColor: AppPreferences.defaultFloatingLyricsActiveColor)
         floatingInactiveColor = Color(nsColor: AppPreferences.defaultFloatingLyricsInactiveColor)
         onFloatingStyleChanged?()
+    }
+
+    func setMenuBarLyricsVisible(_ visible: Bool) {
+        menuBarLyricsVisible = visible
+        AppPreferences.menuBarLyricsVisible = visible
+        onMenuBarPresentationChanged?()
+    }
+
+    func setMenuBarLyricsLanguage(_ language: MenuBarLyricsMode) {
+        guard language != .off else { return }
+        menuBarLyricsLanguage = language
+        AppPreferences.menuBarLyricsLanguage = language
+        onMenuBarPresentationChanged?()
+    }
+
+    func setMenuBarLyricsSweep(_ enabled: Bool) {
+        menuBarLyricsSweep = enabled
+        AppPreferences.menuBarLyricsSweep = enabled
+        onMenuBarPresentationChanged?()
     }
 
     func setMenuBarActiveColor(_ color: Color) {

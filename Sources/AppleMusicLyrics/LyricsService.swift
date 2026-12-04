@@ -33,12 +33,12 @@ final class LyricsService: @unchecked Sendable {
             logger.info("Lyrics source: user file; track=\(track.displayName)")
             document = userDocument
         } else {
-            let appleDocument = provider.lyrics(for: track)
+            let appleDocument = provider.lyrics(for: track) { Task.isCancelled }
             if !appleDocument.lines.isEmpty || !(appleDocument.plainText ?? "").isEmpty {
                 logger.info("Lyrics source: \(appleDocument.source); track=\(track.displayName)")
                 document = appleDocument
             } else if allowLRCLIB, let retainingFallback {
-                return retainingFallback
+                document = retainingFallback
             } else if allowLRCLIB, let remote = await lrclib.lyrics(for: track) {
                 logger.info("Lyrics source: LRCLIB; synced=\(remote.isSynced); track=\(track.displayName)")
                 document = remote

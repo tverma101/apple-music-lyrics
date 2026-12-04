@@ -22,7 +22,7 @@ struct ImmersiveLyricsRootView: View {
         }
         .ignoresSafeArea()
         .environment(\.colorScheme, .dark)
-        .onContinuousHover { _ in model.pokeChrome() }
+        .modifier(ChromeHoverPoke(model: model))
         .sheet(item: $model.translationEditor) { request in
             TranslationEditorSheet(model: model, request: request)
         }
@@ -90,42 +90,37 @@ struct ImmersiveLyricsRootView: View {
 
     private func chrome(size: CGSize) -> some View {
         ZStack {
-            // Top left: close and switch to the compact floating lyrics.
+            // Top left: window controls plus Music-style output and volume.
             GlassCapsule {
-                HStack(spacing: 2) {
-                    ChromeIconButton(systemName: "xmark", help: "Close") { model.onClose?() }
-                    ChromeIconButton(systemName: "pip", help: "Show compact lyrics") {
-                        model.onShowCompactLyrics?()
+                HStack(spacing: 7) {
+                    HStack(spacing: 2) {
+                        ChromeIconButton(systemName: "xmark", help: "Close") { model.onClose?() }
+                        ChromeIconButton(systemName: "pip", help: "Show compact lyrics") {
+                            model.onShowCompactLyrics?()
+                        }
                     }
-                }
-                .padding(.horizontal, 4)
-            }
-            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
-            .padding(.leading, 6)
-            .padding(.top, 6)
-
-            // Top right: output device and volume.
-            GlassCapsule {
-                HStack(spacing: 10) {
-                    AirPlayMenuButton(model: model)
-                        .frame(width: 22, height: 22)
                     Rectangle()
                         .fill(Color.white.opacity(0.18))
                         .frame(width: 1, height: 16)
-                    VolumeSlider(value: Binding(
-                        get: { model.extras.volume },
-                        set: { model.setVolume($0) }
-                    ))
-                    .frame(width: 170)
+                    AirPlayMenuButton(model: model)
+                    VolumeSlider(
+                        value: Binding(
+                            get: { model.extras.volume },
+                            set: { model.previewVolume($0) }
+                        ),
+                        onCommit: { model.setVolume($0) },
+                        onDraggingChanged: { model.isAdjustingVolume = $0 }
+                    )
+                    .frame(width: 112)
                     Image(systemName: model.extras.volume < 1 ? "speaker.slash.fill" : "speaker.wave.2.fill")
                         .font(.system(size: 12, weight: .semibold))
                         .foregroundStyle(Color.white.opacity(0.85))
                         .frame(width: 18)
                 }
-                .padding(.horizontal, 12)
+                .padding(.horizontal, 8)
             }
-            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topTrailing)
-            .padding(.trailing, 8)
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+            .padding(.leading, 6)
             .padding(.top, 6)
 
             // Bottom right: translation, lyrics and Up Next.
@@ -167,6 +162,22 @@ struct ImmersiveLyricsRootView: View {
             .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottomTrailing)
             .padding(.trailing, 10)
             .padding(.bottom, 10)
+        }
+    }
+}
+
+/// Keeps chrome visible while the pointer moves on modern macOS. On macOS 12
+/// and 13, enter/exit events still wake it without requiring the newer API.
+private struct ChromeHoverPoke: ViewModifier {
+    @ObservedObject var model: ImmersiveLyricsModel
+
+    func body(content: Content) -> some View {
+        if #available(macOS 14.0, *) {
+            content.onContinuousHover { _ in model.pokeChrome() }
+        } else {
+            content.onHover { inside in
+                if inside { model.pokeChrome() }
+            }
         }
     }
 }
@@ -492,11 +503,15 @@ private extension View {
 
 private struct VolumeSlider: View {
     @Binding var value: Double
+    let onCommit: (Double) -> Void
+    let onDraggingChanged: (Bool) -> Void
     @State private var dragging = false
+    @State private var dragValue: Double?
 
     var body: some View {
         GeometryReader { proxy in
-            let fraction = CGFloat(min(max(value / 100, 0), 1))
+            let shownValue = dragValue ?? value
+            let fraction = CGFloat(min(max(shownValue / 100, 0), 1))
             let knobWidth: CGFloat = 22
             ZStack(alignment: .leading) {
                 Capsule().fill(Color.white.opacity(0.22)).frame(height: 6)
@@ -514,29 +529,28 @@ private struct VolumeSlider: View {
             .gesture(
                 DragGesture(minimumDistance: 0)
                     .onChanged { drag in
+                        if !dragging { onDraggingChanged(true) }
                         dragging = true
-                        let x = drag.location.x - knobWidth / 2
-                        value = Double(min(max(x / (proxy.size.width - knobWidth), 0), 1) * 100)
+                        dragValue = Self.value(at: drag.location.x, width: proxy.size.width, knobWidth: knobWidth)
                     }
-                    .onEnded { _ in dragging = false }
+                    .onEnded { drag in
+                        let finalValue = Self.value(at: drag.location.x, width: proxy.size.width, knobWidth: knobWidth)
+                        dragging = false
+                        dragValue = nil
+                        onDraggingChanged(false)
+                        onCommit(finalValue)
+                    }
             )
         }
         // Taller than it looks so it is easy to grab.
         .frame(height: 30)
         .animation(.spring(response: 0.25, dampingFraction: 0.8), value: dragging)
     }
-}
 
-/// Music's AirPlay picker. The system route picker would only move this
-/// app's own audio, so the menu lists Music's outputs and switches Music.
-private struct AirPlayMenuButton: NSViewRepresentable {
-    let model: ImmersiveLyricsModel
-
-    func makeNSView(context: Context) -> AirPlayMenuButtonView {
-        AirPlayMenuButtonView(model: model)
+    private static func value(at location: CGFloat, width: CGFloat, knobWidth: CGFloat) -> Double {
+        let x = location - knobWidth / 2
+        return Double(min(max(x / (width - knobWidth), 0), 1) * 100)
     }
-
-    func updateNSView(_ nsView: AirPlayMenuButtonView, context: Context) {}
 }
 
 // MARK: - Translation editor

@@ -4,15 +4,32 @@ import Translation
 
 /// Adds English translations only where Apple Music's cached lyrics lack one.
 /// Translation uses Apple's installed on-device language models and never
-/// changes the original lyric text or its timing.
+/// changes the original lyric text or its timing. The system Translation API
+/// requires a newer OS, so this facade keeps macOS 12 callers on the original
+/// lyrics while modern systems use the implementation below.
 struct OnDeviceLyricsTranslator: Sendable {
+    /// The lyrics' language when macOS supports translating it to English but
+    /// the language has not been downloaded yet; nil otherwise.
+    static func downloadableSourceLanguage(for document: LyricsDocument) async -> String? {
+        guard #available(macOS 26.0, *) else { return nil }
+        return await ModernOnDeviceLyricsTranslator.downloadableSourceLanguage(for: document)
+    }
+
+    func addEnglishTranslations(to document: LyricsDocument) async -> LyricsDocument {
+        guard #available(macOS 26.0, *) else { return document }
+        return await ModernOnDeviceLyricsTranslator().addEnglishTranslations(to: document)
+    }
+}
+
+@available(macOS 26.0, *)
+private struct ModernOnDeviceLyricsTranslator: Sendable {
     private static let targetLanguage = Locale.Language(identifier: "en")
     private let logger = DiagnosticLogger.shared
 
     /// The lyrics' language when macOS supports translating it to English but
     /// the language has not been downloaded yet; nil otherwise.
     static func downloadableSourceLanguage(for document: LyricsDocument) async -> String? {
-        guard #available(macOS 26.0, *), document.isSynced else { return nil }
+        guard document.isSynced else { return nil }
         let text = document.lines
             .filter { $0.translation == nil }
             .map(\.text)
@@ -29,8 +46,7 @@ struct OnDeviceLyricsTranslator: Sendable {
     }
 
     func addEnglishTranslations(to document: LyricsDocument) async -> LyricsDocument {
-        guard #available(macOS 26.0, *),
-              document.isSynced,
+        guard document.isSynced,
               !document.lines.isEmpty else {
             return document
         }

@@ -385,6 +385,35 @@ final class AppleMusicCacheLyricsProviderTests: XCTestCase {
         XCTAssertEqual(document.lines.first?.text, "繁体歌词")
     }
 
+
+    func testCancellationStopsCacheScanBeforeReturningMatch() throws {
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent(UUID().uuidString, isDirectory: true)
+        let dataDirectory = root.appendingPathComponent("fsCachedData", isDirectory: true)
+        try FileManager.default.createDirectory(at: dataDirectory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let response = try cachedResponse(
+            title: "Cancelled Song",
+            artist: "Cancelled Artist",
+            localizations: ttmlLine("Cancelled lyric", begin: 1, end: 2)
+        )
+        try response.write(to: dataDirectory.appendingPathComponent(UUID().uuidString))
+
+        let track = TrackInfo(
+            title: "Cancelled Song",
+            artist: "Cancelled Artist",
+            album: "Test Album",
+            duration: 180,
+            position: 1.5,
+            state: .playing
+        )
+        let document = AppleMusicCacheLyricsProvider(cacheDirectory: root)
+            .lyrics(for: track, shouldCancel: { true })
+
+        XCTAssertTrue(document.lines.isEmpty)
+    }
+
     private func cachedResponse(
         title: String,
         artist: String,

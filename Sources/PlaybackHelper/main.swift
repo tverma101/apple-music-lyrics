@@ -1,5 +1,6 @@
 import AppKit
 import Foundation
+import QuartzCore
 
 private struct Response: Codable {
     let kind: String
@@ -9,18 +10,16 @@ private struct Response: Codable {
     let duration: TimeInterval?
     let position: TimeInterval?
     let state: String?
+    let sampledAt: TimeInterval?
     let error: String?
 }
 
-private let delimiter = "\u{1F}"
 private let script = NSAppleScript(source: """
     tell application "Music"
-        if player state is stopped then
-            return "STOPPED"
-        end if
+        set playbackState to player state
+        if playbackState is stopped then return "STOPPED"
         set t to current track
-        set delim to "\(delimiter)"
-        return (name of t) & delim & (artist of t) & delim & (album of t) & delim & (player state as text) & delim & (player position as text) & delim & (duration of t as text)
+        return {name of t, artist of t, album of t, playbackState as text, duration of t, player position}
     end tell
     """)
 private let encoder = JSONEncoder()
@@ -31,54 +30,51 @@ private func sample() -> Response {
     ).isEmpty else {
         return Response(
             kind: "musicNotRunning", title: nil, artist: nil, album: nil,
-            duration: nil, position: nil, state: nil, error: nil
+            duration: nil, position: nil, state: nil, sampledAt: nil, error: nil
         )
     }
     guard let script else {
         return Response(
             kind: "error", title: nil, artist: nil, album: nil,
-            duration: nil, position: nil, state: nil,
+            duration: nil, position: nil, state: nil, sampledAt: nil,
             error: "Failed to create AppleScript."
         )
     }
 
     var errorInfo: NSDictionary?
     let result = script.executeAndReturnError(&errorInfo)
+    let sampledAt = CACurrentMediaTime()
     if let errorInfo {
         let message = errorInfo[NSAppleScript.errorMessage] as? String
             ?? errorInfo.description
         return Response(
             kind: "error", title: nil, artist: nil, album: nil,
-            duration: nil, position: nil, state: nil, error: message
+            duration: nil, position: nil, state: nil, sampledAt: nil, error: message
         )
     }
 
-    let value = (result.stringValue ?? "")
-        .trimmingCharacters(in: .whitespacesAndNewlines)
-    guard !value.isEmpty, value != "STOPPED" else {
+    if result.numberOfItems == 0, result.stringValue == "STOPPED" {
         return Response(
             kind: "stopped", title: nil, artist: nil, album: nil,
-            duration: nil, position: nil, state: nil, error: nil
+            duration: nil, position: nil, state: nil, sampledAt: nil, error: nil
         )
     }
 
-    let fields = value.components(separatedBy: delimiter)
-    guard fields.count >= 6 else {
+    guard let title = result.atIndex(1)?.stringValue,
+          let artist = result.atIndex(2)?.stringValue,
+          let album = result.atIndex(3)?.stringValue,
+          let state = result.atIndex(4)?.stringValue,
+          let duration = result.atIndex(5)?.doubleValue, duration.isFinite, duration >= 0,
+          let position = result.atIndex(6)?.doubleValue, position.isFinite else {
         return Response(
             kind: "error", title: nil, artist: nil, album: nil,
-            duration: nil, position: nil, state: nil,
-            error: "Unexpected Music response: \(value)"
+            duration: nil, position: nil, state: nil, sampledAt: nil,
+            error: "Unexpected Music playback response."
         )
     }
     return Response(
-        kind: "track",
-        title: fields[0],
-        artist: fields[1],
-        album: fields[2],
-        duration: TimeInterval(fields[5].replacingOccurrences(of: ",", with: ".")),
-        position: TimeInterval(fields[4].replacingOccurrences(of: ",", with: ".")),
-        state: fields[3],
-        error: nil
+        kind: "track", title: title, artist: artist, album: album,
+        duration: duration, position: max(0, position), state: state, sampledAt: sampledAt, error: nil
     )
 }
 

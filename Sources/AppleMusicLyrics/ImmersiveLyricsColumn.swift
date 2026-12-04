@@ -335,7 +335,9 @@ final class LyricRowContainer: NSView {
         super.init(frame: .zero)
         wantsLayer = true
         layerUsesCoreImageFilters = true
-        hosting.sizingOptions = [.intrinsicContentSize]
+        if #available(macOS 13.0, *) {
+            hosting.sizingOptions = [.intrinsicContentSize]
+        }
         hosting.autoresizingMask = [.width, .height]
         addSubview(hosting)
     }
@@ -743,23 +745,37 @@ private struct WordFlowView: View {
 
     var body: some View {
         let groups = WordGrouping.groups(for: line, item: item, wordTimed: exactTiming)
-        LyricFlowLayout(rowSpacing: metrics.rowSpacing) {
-            ForEach(groups.indices, id: \.self) { index in
-                HStack(spacing: 0) {
-                    ForEach(groups[index].indices, id: \.self) { tokenIndex in
-                        let token = groups[index][tokenIndex]
-                        SyllableView(
-                            text: token.text,
-                            progress: progress(for: token),
-                            isActive: isActive,
-                            staticBright: staticBright,
-                            emphasis: emphasis(for: token),
-                            metrics: metrics
-                        )
-                    }
-                }
-                .fixedSize()
+        if #available(macOS 13.0, *) {
+            LyricFlowLayout(rowSpacing: metrics.rowSpacing) {
+                wordGroupContent(groups)
             }
+        } else {
+            // SwiftUI's Layout protocol is unavailable on macOS 12. Keeping
+            // one unwrapped row preserves the lyric content and ordering; the
+            // full-screen player remains otherwise usable there.
+            HStack(spacing: 0) {
+                wordGroupContent(groups)
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func wordGroupContent(_ groups: [[SyllableToken]]) -> some View {
+        ForEach(groups.indices, id: \.self) { index in
+            HStack(spacing: 0) {
+                ForEach(groups[index].indices, id: \.self) { tokenIndex in
+                    let token = groups[index][tokenIndex]
+                    SyllableView(
+                        text: token.text,
+                        progress: progress(for: token),
+                        isActive: isActive,
+                        staticBright: staticBright,
+                        emphasis: emphasis(for: token),
+                        metrics: metrics
+                    )
+                }
+            }
+            .fixedSize()
         }
     }
 
@@ -832,6 +848,7 @@ private struct SyllableView: View {
 }
 
 /// Wraps word groups onto rows, left aligned.
+@available(macOS 13.0, *)
 private struct LyricFlowLayout: Layout {
     var rowSpacing: CGFloat
 

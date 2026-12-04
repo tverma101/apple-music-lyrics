@@ -339,6 +339,7 @@ struct KaraokeLine: NSViewRepresentable {
         view.setPlaying(isPlaying)
     }
 
+    @available(macOS 13.0, *)
     func sizeThatFits(_ proposal: ProposedViewSize, nsView: KaraokeLineNSView, context: Context) -> CGSize? {
         // Unbounded or zero trial widths measure at the column width.
         let width = proposal.width.flatMap { $0.isFinite && $0 > 0 ? $0 : nil } ?? metrics.width

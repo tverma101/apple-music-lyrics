@@ -37,6 +37,24 @@ enum BackgroundBrightness: String, CaseIterable {
 }
 
 
+
+/// What the menu bar shows while a song with lyrics plays.
+enum MenuBarLyricsMode: String, CaseIterable {
+    /// The English translation when the line has one, else the original.
+    case english
+    case original
+    /// Only the ♪ icon.
+    case off
+
+    var title: String {
+        switch self {
+        case .english: return L("英文（有翻译时）", "English (Translation When Available)")
+        case .original: return L("原文", "Original Language")
+        case .off: return L("关闭", "Off")
+        }
+    }
+}
+
 enum FloatingLyricsMode: String, CaseIterable {
     case immersive
     case desktop
@@ -108,6 +126,9 @@ enum AppPreferences {
         static let floatingFontScale = "floatingLyrics.fontScale"
         static let floatingActiveColor = "floatingLyrics.activeColor"
         static let floatingInactiveColor = "floatingLyrics.inactiveColor"
+        static let menuBarMode = "menuBarLyrics.mode"
+        static let menuBarSweep = "menuBarLyrics.sweep"
+        static let menuBarVisible = "menuBarLyrics.visible"
         static let menuBarActiveColor = "menuBarLyrics.activeColor"
         static let menuBarInactiveColor = "menuBarLyrics.inactiveColor"
         static let exportIncludeTranslation = "export.includeTranslation"
@@ -124,6 +145,40 @@ enum AppPreferences {
 
     static let defaultMenuBarLyricsActiveColor = NSColor.labelColor.withAlphaComponent(0.96)
     static let defaultMenuBarLyricsInactiveColor = NSColor.labelColor.withAlphaComponent(0.42)
+
+    /// Whether lyrics show in the menu bar at all; when off it shows only
+    /// the compact launcher icon. Older settings stored this as the "off" language.
+    static var menuBarLyricsVisible: Bool {
+        get {
+            defaultedBool(Key.menuBarVisible, default: UserDefaults.standard.string(forKey: Key.menuBarMode) != MenuBarLyricsMode.off.rawValue)
+        }
+        set { UserDefaults.standard.set(newValue, forKey: Key.menuBarVisible) }
+    }
+
+    /// Which lyrics the menu bar shows when it shows them: English or
+    /// Original (never `.off`).
+    static var menuBarLyricsLanguage: MenuBarLyricsMode {
+        get {
+            let mode: MenuBarLyricsMode = enumValue(Key.menuBarMode, default: .english)
+            return mode == .off ? .english : mode
+        }
+        set {
+            guard newValue != .off else { return }
+            UserDefaults.standard.set(newValue.rawValue, forKey: Key.menuBarMode)
+        }
+    }
+
+    /// What the menu bar shows now: `.off` when lyrics are hidden.
+    static var menuBarLyricsMode: MenuBarLyricsMode {
+        menuBarLyricsVisible ? menuBarLyricsLanguage : .off
+    }
+
+    /// Animate the word sweep in the menu bar. Off by default because every
+    /// menu-bar redraw makes macOS re-render the item in software.
+    static var menuBarLyricsSweep: Bool {
+        get { defaultedBool(Key.menuBarSweep, default: false) }
+        set { UserDefaults.standard.set(newValue, forKey: Key.menuBarSweep) }
+    }
 
     static var lrclibEnabled: Bool {
         get { UserDefaults.standard.bool(forKey: Key.lrclibEnabled) }

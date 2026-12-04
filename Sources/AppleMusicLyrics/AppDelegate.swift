@@ -31,6 +31,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var lastTrackKeyForUI: String?
     private var lastLoggedPlaybackState: String?
     private var updateTask: Task<Void, Never>?
+    private var lyricsLoadTask: Task<Void, Never>?
+    private var lyricsLoadGeneration = 0
+    private var appleFallbackRetryInterval: TimeInterval = 2
+    private var nextAppleFallbackRetryAt = Date.distantPast
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         logger.startSession()
@@ -61,6 +65,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
         uiState.onMenuBarColorsChanged = { [weak self] in
             self?.menuBar.reloadColors()
+        }
+        uiState.onMenuBarPresentationChanged = { [weak self] in
+            guard let self else { return }
+            self.menuBar.apply(status: self.uiState.status)
         }
         uiState.onToggleFloating = { [weak self] in
             self?.floating.toggle()
@@ -304,6 +312,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
         case .stopped:
             logPlaybackState("playback stopped")
+            cancelLyricsLoad()
             latestTrack = nil
             currentTrackKey = nil
             currentLyrics = .empty
@@ -311,6 +320,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
         case .musicNotRunning:
             logPlaybackState("Music.app not running")
+            cancelLyricsLoad()
             latestTrack = nil
             currentTrackKey = nil
             currentLyrics = .empty
@@ -331,6 +341,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             currentLyrics = .empty
             forceRefresh = false
             trackChangedAt = Date()
+            appleFallbackRetryInterval = 2
+            nextAppleFallbackRetryAt = Date.distantPast
             loadLyrics(for: track, showLoading: true)
             apply(.loadingLyrics(track))
             return
@@ -344,9 +356,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
 
         // Keep the fallback visible while Music finishes writing its local cache.
-        if !isLoadingLyrics, currentLyrics.source == LRCLibLyricsProvider.source,
-           Date().timeIntervalSince(lastLyricsAttempt) >= 2 {
-            loadLyrics(for: track, showLoading: false, retainingFallback: currentLyrics)
+        // Back off exponentially: an absent Apple cache must not make an opt-in
+        // LRCLIB fallback rescan hundreds of cache responses every two seconds.
+        if !isLoadingLyrics, currentLyrics.source == LRCLibLyricsProvider.source {
+            let now = Date()
+            if nextAppleFallbackRetryAt == .distantPast {
+                nextAppleFallbackRetryAt = now.addingTimeInterval(appleFallbackRetryInterval)
+            } else if now >= nextAppleFallbackRetryAt {
+                nextAppleFallbackRetryAt = now.addingTimeInterval(appleFallbackRetryInterval)
+                appleFallbackRetryInterval = min(appleFallbackRetryInterval * 2, 30)
+                loadLyrics(for: track, showLoading: false, retainingFallback: currentLyrics)
+            }
         }
 
         if currentLyrics.isSynced, let line = currentLyrics.line(at: track.position) {
@@ -372,6 +392,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         showLoading: Bool,
         retainingFallback: LyricsDocument? = nil
     ) {
+        lyricsLoadTask?.cancel()
+        lyricsLoadGeneration &+= 1
+        let generation = lyricsLoadGeneration
         isLoadingLyrics = true
         showsLoadingState = showLoading
         lastLyricsAttempt = Date()
@@ -380,12 +403,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         lyricsRequestID = requestID
         let allowLRCLIB = AppPreferences.lrclibEnabled
 
-        Task { [lyricsService] in
+        lyricsLoadTask = Task { [lyricsService] in
             let document = await lyricsService.lyrics(
-                for: track, allowLRCLIB: allowLRCLIB, retainingFallback: retainingFallback
+                for: track,
+                allowLRCLIB: allowLRCLIB,
+                retainingFallback: retainingFallback
             )
+            guard !Task.isCancelled else { return }
             await MainActor.run {
-                guard self.currentTrackKey == key, self.lyricsRequestID == requestID else { return }
+                guard self.lyricsLoadGeneration == generation,
+                      self.currentTrackKey == key,
+                      self.lyricsRequestID == requestID else { return }
+                self.lyricsLoadTask = nil
                 if self.currentLyrics != document {
                     self.lastDisplayedLine = nil
                     self.lastTrackKeyForUI = nil
@@ -399,6 +428,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 }
             }
         }
+    }
+
+    private func cancelLyricsLoad() {
+        lyricsLoadTask?.cancel()
+        lyricsLoadTask = nil
+        lyricsLoadGeneration &+= 1
+        isLoadingLyrics = false
+        showsLoadingState = false
     }
 
     private func forceRefreshLyrics() {

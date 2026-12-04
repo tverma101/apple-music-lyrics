@@ -6,14 +6,17 @@ Thanks for contributing to Apple Music Lyrics.
 
 Requirements:
 
-- macOS 13 or later
+- macOS 12 or later
 - Swift 5.9 or Xcode 15 or later
+- Stable Rust toolchain with Cargo
 - Music.app for integration testing
 
 Build and test before opening a pull request:
 
 ```bash
 swift build
+cargo test --locked --manifest-path Backend/Cargo.toml --target-dir .build/rust
+./scripts/build-backend.sh
 swift test
 ```
 
