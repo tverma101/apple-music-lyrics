@@ -7,8 +7,8 @@ private enum MenuBarLyricsColorPreference: Int, CaseIterable {
 
     var title: String {
         switch self {
-        case .active: return "高亮歌词颜色…"
-        case .inactive: return "未高亮歌词颜色…"
+        case .active: return "Highlighted Lyrics Color…"
+        case .inactive: return "Unhighlighted Lyrics Color…"
         }
     }
 
@@ -34,35 +34,40 @@ final class MenuBarController: NSObject {
     private let playerItem = NSMenuItem()
     private let playerView = MenuPlayerView()
     private let checkForUpdatesItem = NSMenuItem(
-        title: "检查更新…",
+        title: "Check for Updates…",
         action: #selector(checkForUpdates),
         keyEquivalent: ""
     )
 
+    private let immersiveItem = NSMenuItem(
+        title: "Full Screen Lyrics",
+        action: #selector(toggleImmersive),
+        keyEquivalent: "f"
+    )
     private let floatingItem = NSMenuItem(
-        title: "浮动歌词",
+        title: "Floating Lyrics",
         action: #selector(toggleFloating),
         keyEquivalent: "l"
     )
     private let lockFloatingItem = NSMenuItem(
-        title: "锁定浮动歌词",
+        title: "Lock Floating Lyrics",
         action: #selector(toggleFloatingLock),
         keyEquivalent: "k"
     )
     private let clickThroughItem = NSMenuItem(
-        title: "鼠标穿透浮动歌词",
+        title: "Click Through Floating Lyrics",
         action: #selector(toggleFloatingClickThrough),
         keyEquivalent: ""
     )
 
-    private let exportItem = NSMenuItem(title: "导出歌词", action: nil, keyEquivalent: "")
+    private let exportItem = NSMenuItem(title: "Export Lyrics", action: nil, keyEquivalent: "")
     private let exportTranslationItem = NSMenuItem(
-        title: "包含翻译",
+        title: "Include Translations",
         action: #selector(toggleExportTranslation),
         keyEquivalent: ""
     )
     private let exportTransliterationItem = NSMenuItem(
-        title: "包含音译",
+        title: "Include Transliterations",
         action: #selector(toggleExportTransliteration),
         keyEquivalent: ""
     )
@@ -73,10 +78,13 @@ final class MenuBarController: NSObject {
     private var exportableTrack: TrackInfo?
     private var floatingVisible = false
     private var selectedColorPreference: MenuBarLyricsColorPreference?
+    private var isMenuOpen = false
+    private var deferredTitleUpdate: (() -> Void)?
 
     var onRefreshLyrics: (() -> Void)?
     var onCheckForUpdates: (() -> Void)?
     var onToggleFloating: (() -> Void)?
+    var onToggleImmersive: (() -> Void)?
     var onToggleFloatingLock: (() -> Void)?
     var onToggleFloatingClickThrough: (() -> Void)?
     var onSeek: ((TimeInterval) -> Void)?
@@ -89,6 +97,8 @@ final class MenuBarController: NSObject {
     override init() {
         statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
         super.init()
+        immersiveItem.target = self
+        immersiveItem.keyEquivalentModifierMask = [.control, .option]
         floatingItem.target = self
         floatingItem.keyEquivalentModifierMask = [.control, .option]
         lockFloatingItem.target = self
@@ -117,7 +127,91 @@ final class MenuBarController: NSObject {
         updatePlaybackProgress(track: track)
         guard let index = lyrics.lineIndex(at: track.position),
               index < lyrics.lines.count else { return }
-        setKaraokeTitle(line: lyrics.lines[index], track: track)
+        let line: LyricLine
+        switch AppPreferences.menuBarLyricsMode {
+        case .off:
+            setTitle(track.state == .paused ? "⏸" : "♪")
+            return
+        case .original:
+            line = lyrics.lines[index]
+        case .english:
+            line = Self.englishLine(in: lyrics, at: index)
+        }
+        if AppPreferences.menuBarLyricsSweep {
+            let timed = Self.lineWithEstimatedTiming(line, in: lyrics, at: index, duration: track.duration)
+            setKaraokeTitle(line: timed, track: track)
+        } else {
+            let text = line.text.trimmingCharacters(in: .whitespacesAndNewlines)
+            setTitle(fitted((track.state == .paused ? "⏸ " : "") + (text.isEmpty ? "♪" : text)))
+        }
+    }
+
+    /// Shortens text to fit the menu bar width the sweeping title uses.
+    private var fittedCache: (input: String, output: String)?
+
+    private func fitted(_ text: String) -> String {
+        if let fittedCache, fittedCache.input == text { return fittedCache.output }
+        let output = fit(text)
+        fittedCache = (text, output)
+        return output
+    }
+
+    private func fit(_ text: String) -> String {
+        let screen = statusItem.button?.window?.screen ?? NSScreen.main
+        var maximumWidth: CGFloat = (screen?.frame.width ?? 1440) <= 1800 ? 140 : 160
+        if let rightArea = screen?.auxiliaryTopRightArea, rightArea.width > 0 {
+            maximumWidth = min(150, max(110, rightArea.width * 0.22))
+        }
+        let font = NSFont.menuBarFont(ofSize: 0)
+        func width(_ value: String) -> CGFloat { (value as NSString).size(withAttributes: [.font: font]).width }
+        guard width(text) > maximumWidth else { return text }
+        var characters = Array(text)
+        while characters.count > 1, width(String(characters) + "…") > maximumWidth {
+            characters.removeLast()
+        }
+        return String(characters).trimmingCharacters(in: .whitespaces) + "…"
+    }
+
+    /// Ordinary LRC supplies a start time for each line, not for each word.
+    /// Estimate one timed segment so the menu bar can fill through that line.
+    static func lineWithEstimatedTiming(
+        _ line: LyricLine, in lyrics: LyricsDocument, at index: Int, duration: TimeInterval
+    ) -> LyricLine {
+        guard line.words.isEmpty, !line.text.isEmpty else { return line }
+        let next = lyrics.lines.dropFirst(index + 1).first { $0.time > line.time }?.time
+        let end = next ?? (duration > line.time ? min(duration, line.time + 4) : line.time + 4)
+        return LyricLine(
+            time: line.time, text: line.text,
+            words: [LyricWord(text: line.text, start: line.time, end: max(line.time + 0.01, end))],
+            translation: line.translation, transliteration: line.transliteration
+        )
+    }
+
+    /// The line at `index` with its English translation as the text, timed as
+    /// one block from the line's start to the next line, so it still fills in
+    /// as the line is sung. Lines without a translation are kept as they are.
+    static func englishLine(in lyrics: LyricsDocument, at index: Int) -> LyricLine {
+        let line = lyrics.lines[index]
+        guard let translation = line.translation?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !translation.isEmpty else { return line }
+        let start = line.words.first?.start ?? line.time
+        var end = line.words.last?.end ?? 0
+        if end <= start {
+            end = index + 1 < lyrics.lines.count ? lyrics.lines[index + 1].time : start + 4
+        }
+        return LyricLine(
+            time: line.time,
+            text: translation,
+            words: [LyricWord(text: translation, start: start, end: max(end, start + 0.1))]
+        )
+    }
+
+    /// The menu bar text for a line in a lyrics document without timing.
+    private func menuBarText(for currentLine: String, in lyrics: LyricsDocument) -> String {
+        guard AppPreferences.menuBarLyricsMode == .english,
+              let translation = lyrics.lines.first(where: { $0.text == currentLine })?.translation,
+              !translation.isEmpty else { return currentLine }
+        return translation
     }
 
     func setFloatingVisible(_ visible: Bool) {
@@ -131,15 +225,17 @@ final class MenuBarController: NSObject {
     }
 
     func setCheckingForUpdates(_ checking: Bool) {
-        checkForUpdatesItem.title = checking ? "正在检查更新…" : "检查更新…"
+        checkForUpdatesItem.title = checking ? "Checking for Updates…" : "Check for Updates…"
         checkForUpdatesItem.isEnabled = !checking
         isCheckingForUpdates = checking
     }
 
     private func configureStatusItem() {
+        menu.delegate = self
         if let button = statusItem.button {
             button.title = "♪"
             button.toolTip = "Apple Music Lyrics"
+            button.setAccessibilityLabel("Apple Music Lyrics")
             button.font = NSFont.menuBarFont(ofSize: 13)
             button.imagePosition = .imageLeading
             button.wantsLayer = true
@@ -148,6 +244,7 @@ final class MenuBarController: NSObject {
             karaokeTitleView.isHidden = true
             button.addSubview(karaokeTitleView)
         }
+        statusItem.isVisible = true
         statusItem.menu = menu
     }
 
@@ -157,12 +254,101 @@ final class MenuBarController: NSObject {
         menu.addItem(playerItem)
         menu.addItem(.separator())
 
+        // Full screen
+        menu.addItem(Self.sectionHeader("Full Screen"))
+        immersiveItem.title = "Show Full-Screen Lyrics"
+        menu.addItem(immersiveItem)
+        let builtInDisplay = NSMenuItem(
+            title: "Open on Mac's Built-in Display",
+            action: #selector(toggleImmersiveOnBuiltInDisplay(_:)),
+            keyEquivalent: ""
+        )
+        builtInDisplay.target = self
+        builtInDisplay.state = AppPreferences.immersiveOnBuiltInDisplay ? .on : .off
+        menu.addItem(builtInDisplay)
+        let background = NSMenuItem(title: "Background Brightness", action: nil, keyEquivalent: "")
+        let backgroundMenu = NSMenu(title: "Background Brightness")
+        for brightness in BackgroundBrightness.allCases {
+            let item = NSMenuItem(title: brightness.title, action: #selector(selectBackgroundBrightness(_:)), keyEquivalent: "")
+            item.target = self
+            item.representedObject = brightness.rawValue
+            item.state = AppPreferences.backgroundBrightness == brightness ? .on : .off
+            backgroundMenu.addItem(item)
+        }
+        background.submenu = backgroundMenu
+        menu.addItem(background)
+
+        // Floating window
+        menu.addItem(.separator())
+        menu.addItem(Self.sectionHeader("Floating Window"))
+        floatingItem.title = "Show Floating Lyrics"
         menu.addItem(floatingItem)
+        lockFloatingItem.title = "Lock Position"
         menu.addItem(lockFloatingItem)
+        clickThroughItem.title = "Click Through"
         menu.addItem(clickThroughItem)
 
+        // Menu bar
+        menu.addItem(.separator())
+        menu.addItem(Self.sectionHeader("Menu Bar"))
+        let visible = AppPreferences.menuBarLyricsVisible
+        let showInMenuBar = NSMenuItem(
+            title: "Show Lyrics in Menu Bar",
+            action: #selector(toggleMenuBarLyrics(_:)),
+            keyEquivalent: ""
+        )
+        showInMenuBar.target = self
+        showInMenuBar.state = visible ? .on : .off
+        showInMenuBar.toolTip = "When off, the menu bar shows only the ♪ icon."
+        menu.addItem(showInMenuBar)
+
+        let language = NSMenuItem(title: "Language", action: nil, keyEquivalent: "")
+        let languageMenu = NSMenu(title: "Language")
+        for mode in [MenuBarLyricsMode.english, .original] {
+            let item = NSMenuItem(title: mode.title, action: #selector(selectMenuBarLyricsMode(_:)), keyEquivalent: "")
+            item.target = self
+            item.representedObject = mode.rawValue
+            item.state = AppPreferences.menuBarLyricsLanguage == mode ? .on : .off
+            languageMenu.addItem(item)
+        }
+        language.submenu = languageMenu
+        language.isHidden = !visible
+        menu.addItem(language)
+
+        let sweep = NSMenuItem(title: "Animate Words (Uses More CPU)", action: #selector(toggleMenuBarSweep(_:)), keyEquivalent: "")
+        sweep.target = self
+        sweep.state = AppPreferences.menuBarLyricsSweep ? .on : .off
+        sweep.isHidden = !visible
+        menu.addItem(sweep)
+
+        let colors = NSMenuItem(title: "Colors", action: nil, keyEquivalent: "")
+        let colorsMenu = NSMenu(title: "Colors")
+        for preference in MenuBarLyricsColorPreference.allCases {
+            let item = NSMenuItem(
+                title: preference.title,
+                action: #selector(showLyricsColorPanel(_:)),
+                keyEquivalent: ""
+            )
+            item.target = self
+            item.tag = preference.rawValue
+            colorsMenu.addItem(item)
+        }
+        colorsMenu.addItem(.separator())
+        let resetColors = NSMenuItem(
+            title: "Reset Colors",
+            action: #selector(resetLyricsColors),
+            keyEquivalent: ""
+        )
+        resetColors.target = self
+        colorsMenu.addItem(resetColors)
+        colors.submenu = colorsMenu
+        colors.isHidden = !visible
+        menu.addItem(colors)
+
+        // Lyrics
+        menu.addItem(.separator())
         let refresh = NSMenuItem(
-            title: "刷新歌词",
+            title: "Refresh Lyrics",
             action: #selector(refreshLyrics),
             keyEquivalent: "r"
         )
@@ -173,31 +359,12 @@ final class MenuBarController: NSObject {
         menu.addItem(exportItem)
 
         menu.addItem(.separator())
-        for preference in MenuBarLyricsColorPreference.allCases {
-            let item = NSMenuItem(
-                title: preference.title,
-                action: #selector(showLyricsColorPanel(_:)),
-                keyEquivalent: ""
-            )
-            item.target = self
-            item.tag = preference.rawValue
-            menu.addItem(item)
-        }
-        let resetColors = NSMenuItem(
-            title: "恢复默认歌词颜色",
-            action: #selector(resetLyricsColors),
-            keyEquivalent: ""
-        )
-        resetColors.target = self
-        menu.addItem(resetColors)
 
-        menu.addItem(.separator())
-
-        let diagnostic = NSMenuItem(title: "诊断日志", action: nil, keyEquivalent: "")
-        let diagnosticMenu = NSMenu(title: "诊断日志")
+        let diagnostic = NSMenuItem(title: "Diagnostic Log", action: nil, keyEquivalent: "")
+        let diagnosticMenu = NSMenu(title: "Diagnostic Log")
 
         let viewLog = NSMenuItem(
-            title: "查看日志…",
+            title: "View Log…",
             action: #selector(showDiagnosticLog),
             keyEquivalent: ""
         )
@@ -205,7 +372,7 @@ final class MenuBarController: NSObject {
         diagnosticMenu.addItem(viewLog)
 
         let copyLog = NSMenuItem(
-            title: "复制日志",
+            title: "Copy Log",
             action: #selector(copyDiagnosticLog),
             keyEquivalent: ""
         )
@@ -213,7 +380,7 @@ final class MenuBarController: NSObject {
         diagnosticMenu.addItem(copyLog)
 
         let revealLog = NSMenuItem(
-            title: "在访达中显示",
+            title: "Show in Finder",
             action: #selector(revealDiagnosticLog),
             keyEquivalent: ""
         )
@@ -222,12 +389,11 @@ final class MenuBarController: NSObject {
 
         diagnostic.submenu = diagnosticMenu
         menu.addItem(diagnostic)
-        menu.addItem(checkForUpdatesItem)
 
         menu.addItem(.separator())
 
         let quit = NSMenuItem(
-            title: "退出 Apple Music Lyrics",
+            title: "Quit Apple Music Lyrics",
             action: #selector(quit),
             keyEquivalent: "q"
         )
@@ -235,11 +401,21 @@ final class MenuBarController: NSObject {
         menu.addItem(quit)
     }
 
+    /// A small grey title above a group of menu items.
+    private static func sectionHeader(_ title: String) -> NSMenuItem {
+        if #available(macOS 14.0, *) {
+            return .sectionHeader(title: title)
+        }
+        let item = NSMenuItem(title: title, action: nil, keyEquivalent: "")
+        item.isEnabled = false
+        return item
+    }
+
     private func makeExportMenu() -> NSMenu {
-        let exportMenu = NSMenu(title: "导出歌词")
+        let exportMenu = NSMenu(title: "Export Lyrics")
         for format in LyricsExportFormat.allCases {
             let item = NSMenuItem(
-                title: "导出为 \(format.title)…",
+                title: "Export as \(format.title)…",
                 action: #selector(exportLyrics(_:)),
                 keyEquivalent: format == .lrc ? "e" : ""
             )
@@ -250,7 +426,7 @@ final class MenuBarController: NSObject {
         exportMenu.addItem(.separator())
 
         let copy = NSMenuItem(
-            title: "拷贝歌词",
+            title: "Copy Lyrics",
             action: #selector(copyLyrics),
             keyEquivalent: ""
         )
@@ -275,7 +451,10 @@ final class MenuBarController: NSObject {
 
     // MARK: - Public updates
 
+    private var lastStatus: AppStatus?
+
     func apply(status: AppStatus) {
+        lastStatus = status
         if case .showing(let track, let lyrics, _) = status {
             exportableTrack = track
             exportableLyrics = lyrics
@@ -287,37 +466,38 @@ final class MenuBarController: NSObject {
         switch status {
         case .idle:
             setTitle("♪")
-            playerView.update(track: nil, message: "未播放歌曲")
+            playerView.update(track: nil, message: "Not Playing")
 
         case .musicNotRunning:
-            setTitle("♪ Music")
-            playerView.update(track: nil, message: "打开“音乐”并开始播放")
+            setTitle("♪")
+            playerView.update(track: nil, message: "Open Music and start playing")
 
         case .stopped:
-            setTitle("♪ 已停止")
-            playerView.update(track: nil, message: "播放已停止")
+            setTitle("⏸")
+            playerView.update(track: nil, message: "Playback stopped")
 
         case .loadingLyrics(let track):
-            setTitle(truncate("… \(track.title)"))
+            setTitle("♪")
             playerView.update(track: track)
 
         case .showing(let track, let lyrics, let currentLine):
             playerView.update(track: track, artworkURL: lyrics.artworkURL)
-            if lyrics.isSynced, lyrics.lineIndex(at: track.position) != nil {
+            if AppPreferences.menuBarLyricsMode == .off {
+                setTitle(track.state == .paused ? "⏸" : "♪")
+            } else if lyrics.isSynced, lyrics.lineIndex(at: track.position) != nil {
                 updateKaraokeProgress(track: track, lyrics: lyrics)
             } else {
                 let prefix = track.state == .paused ? "⏸ " : ""
-                let display = currentLine.isEmpty ? track.displayName : currentLine
-                setTitle(truncate(prefix + display))
+                let display = currentLine.isEmpty ? "♪" : menuBarText(for: currentLine, in: lyrics)
+                setTitle(fitted(prefix + display))
             }
 
         case .noLyrics(let track):
-            let prefix = track.state == .paused ? "⏸ " : "♪ "
-            setTitle(truncate(prefix + track.displayName))
+            setTitle(track.state == .paused ? "⏸" : "♪")
             playerView.update(track: track)
 
         case .error(let message):
-            setTitle("♪ Error")
+            setTitle("♪")
             playerView.update(track: nil, message: message)
         }
     }
@@ -325,49 +505,52 @@ final class MenuBarController: NSObject {
     // MARK: - Helpers
 
     private func setTitle(_ title: String) {
+        if isMenuOpen {
+            deferredTitleUpdate = { [weak self] in self?.setTitle(title) }
+            return
+        }
+        if !statusItem.isVisible { statusItem.isVisible = true }
+        guard statusItem.button?.title != title || !karaokeTitleView.isHidden else { return }
         karaokeTitleView.deactivate()
         karaokeTitleView.isHidden = true
         statusItem.length = NSStatusItem.variableLength
         statusItem.button?.title = title
+        statusItem.button?.setAccessibilityLabel(title)
     }
 
     private func setKaraokeTitle(line: LyricLine, track: TrackInfo) {
+        if isMenuOpen {
+            deferredTitleUpdate = { [weak self] in self?.setKaraokeTitle(line: line, track: track) }
+            return
+        }
         guard let button = statusItem.button else { return }
+        if !statusItem.isVisible { statusItem.isVisible = true }
+        guard AppPreferences.menuBarLyricsVisible else {
+            setTitle(track.state == .paused ? "⏸" : "♪")
+            return
+        }
 
-        let displayText = karaokeTitleView.update(line: line, track: track, limit: 120)
         let screen = button.window?.screen ?? NSScreen.main
         let screenWidth = screen?.frame.width ?? 1440
         let maximumWidth: CGFloat
         if let rightArea = screen?.auxiliaryTopRightArea, rightArea.width > 0 {
             // On notched MacBooks, status items share only the area to the
             // right of the camera housing. Keep lyrics to a small fraction of it.
-            maximumWidth = min(200, max(160, rightArea.width * 0.25))
+            maximumWidth = min(150, max(110, rightArea.width * 0.22))
         } else if screenWidth <= 1800 {
-            maximumWidth = 180
+            maximumWidth = 140
         } else {
-            maximumWidth = 200
+            maximumWidth = 160
         }
         // Keep the width stable between lines without reserving excessive
         // menu bar space for short lyrics. Longer lines scroll within the view.
-        statusItem.length = maximumWidth
-        if button.attributedTitle.string != displayText {
-            button.attributedTitle = NSAttributedString(
-                string: displayText,
-                attributes: [
-                    .font: NSFont.menuBarFont(ofSize: 13),
-                    .foregroundColor: NSColor.clear
-                ]
-            )
-        }
+        if statusItem.length != maximumWidth { statusItem.length = maximumWidth }
+        let displayText = karaokeTitleView.update(line: line, track: track, limit: 120)
+        // The custom view draws the title. Keeping a second transparent copy
+        // makes AppKit typeset it again for every status-item snapshot.
+        if !button.attributedTitle.string.isEmpty { button.title = "" }
+        if button.accessibilityLabel() != displayText { button.setAccessibilityLabel(displayText) }
         karaokeTitleView.isHidden = false
-        karaokeTitleView.needsDisplay = true
-    }
-
-    private func truncate(_ text: String, limit: Int = 48) -> String {
-        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard trimmed.count > limit else { return trimmed }
-        let end = trimmed.index(trimmed.startIndex, offsetBy: limit - 1)
-        return String(trimmed[..<end]) + "…"
     }
 
     // MARK: - Actions
@@ -422,7 +605,7 @@ final class MenuBarController: NSObject {
         )
 
         let panel = NSSavePanel()
-        panel.title = "导出歌词"
+        panel.title = "Export Lyrics"
         panel.nameFieldStringValue = LyricsExporter.suggestedFilename(track: track, format: format)
         panel.allowedContentTypes = [format.contentType]
         panel.isExtensionHidden = false
@@ -436,7 +619,7 @@ final class MenuBarController: NSObject {
             } catch {
                 DiagnosticLogger.shared.warning("Lyrics export failed: \(error.localizedDescription)")
                 let alert = NSAlert(error: error)
-                alert.messageText = "导出歌词失败"
+                alert.messageText = "Couldn’t Export Lyrics"
                 alert.runModal()
             }
         }
@@ -457,6 +640,40 @@ final class MenuBarController: NSObject {
         DiagnosticLogger.shared.info("Lyrics copied to pasteboard")
     }
 
+    @objc private func toggleImmersiveOnBuiltInDisplay(_ sender: NSMenuItem) {
+        AppPreferences.immersiveOnBuiltInDisplay.toggle()
+        sender.state = AppPreferences.immersiveOnBuiltInDisplay ? .on : .off
+    }
+
+    @objc private func toggleMenuBarSweep(_ sender: NSMenuItem) {
+        AppPreferences.menuBarLyricsSweep.toggle()
+        sender.state = AppPreferences.menuBarLyricsSweep ? .on : .off
+        if let lastStatus { apply(status: lastStatus) }
+    }
+
+    @objc private func selectBackgroundBrightness(_ sender: NSMenuItem) {
+        guard let raw = sender.representedObject as? String,
+              let brightness = BackgroundBrightness(rawValue: raw) else { return }
+        AppPreferences.backgroundBrightness = brightness
+        sender.menu?.items.forEach { $0.state = ($0.representedObject as? String) == raw ? .on : .off }
+    }
+
+    @objc private func toggleMenuBarLyrics(_ sender: NSMenuItem) {
+        AppPreferences.menuBarLyricsVisible.toggle()
+        // Show or hide the options that only apply while lyrics are shown.
+        rebuildMenu()
+        if let lastStatus { apply(status: lastStatus) }
+    }
+
+    @objc private func selectMenuBarLyricsMode(_ sender: NSMenuItem) {
+        guard let raw = sender.representedObject as? String,
+              let mode = MenuBarLyricsMode(rawValue: raw) else { return }
+        AppPreferences.menuBarLyricsLanguage = mode
+        sender.menu?.items.filter { $0.representedObject is String }
+            .forEach { $0.state = ($0.representedObject as? String) == raw ? .on : .off }
+        if let lastStatus { apply(status: lastStatus) }
+    }
+
     @objc private func toggleExportTranslation() {
         AppPreferences.exportIncludeTranslation.toggle()
         exportTranslationItem.state = AppPreferences.exportIncludeTranslation ? .on : .off
@@ -469,6 +686,10 @@ final class MenuBarController: NSObject {
 
     @objc private func toggleFloating() {
         onToggleFloating?()
+    }
+
+    @objc private func toggleImmersive() {
+        onToggleImmersive?()
     }
 
     @objc private func quit() {
@@ -501,7 +722,7 @@ final class MenuBarController: NSObject {
                 backing: .buffered,
                 defer: false
             )
-            window.title = "Apple Music Lyrics 诊断日志"
+            window.title = "Apple Music Lyrics Diagnostic Log"
             window.contentView = scroll
             window.center()
             window.isReleasedWhenClosed = false
@@ -530,6 +751,21 @@ final class MenuBarController: NSObject {
 
 }
 
+extension MenuBarController: NSMenuDelegate {
+    func menuWillOpen(_ menu: NSMenu) {
+        isMenuOpen = true
+        playerView.menuOpenedAt = ProcessInfo.processInfo.systemUptime
+    }
+
+    func menuDidClose(_ menu: NSMenu) {
+        isMenuOpen = false
+        playerView.menuOpenedAt = nil
+        let update = deferredTitleUpdate
+        deferredTitleUpdate = nil
+        update?()
+    }
+}
+
 extension MenuBarController: NSMenuItemValidation {
     func validateMenuItem(_ menuItem: NSMenuItem) -> Bool {
         switch menuItem.action {
@@ -549,6 +785,74 @@ extension MenuBarController: NSMenuItemValidation {
 }
 
 // MARK: - Menu player
+
+private func isNewMenuClick(_ event: NSEvent, in control: NSView, openedAt: TimeInterval?) -> Bool {
+    guard let openedAt, event.type == .leftMouseDown, event.timestamp > openedAt,
+          let window = control.window else { return false }
+    if let eventWindow = event.window, eventWindow !== window { return false }
+    let point = event.window == nil
+        ? window.convertPoint(fromScreen: event.locationInWindow)
+        : event.locationInWindow
+    return control.bounds.contains(control.convert(point, from: nil))
+}
+
+private final class MenuTransportButton: NSButton {
+    var menuOpenedAt: TimeInterval?
+
+    override func mouseDown(with event: NSEvent) {
+        guard isEnabled, isNewMenuClick(event, in: self, openedAt: menuOpenedAt) else { return }
+        super.mouseDown(with: event)
+    }
+}
+
+final class MenuSeekSlider: NSSlider {
+    var menuOpenedAt: TimeInterval?
+    private var trackKey: String? {
+        didSet {
+            if trackKey != oldValue { pressedTrackKey = nil }
+        }
+    }
+    private(set) var isTrackingMouse = false
+    private var pressedTrackKey: String?
+    private var playbackPosition: TimeInterval = 0
+    private var playbackDuration: TimeInterval = 0
+
+    func updatePlayback(trackKey: String?, position: TimeInterval, duration: TimeInterval) {
+        self.trackKey = trackKey
+        playbackPosition = position
+        playbackDuration = duration
+        isEnabled = trackKey != nil && duration > 0
+        if !isTrackingMouse { displayPlaybackPosition() }
+    }
+
+    private func displayPlaybackPosition() {
+        maxValue = playbackDuration > 0 ? playbackDuration : 1
+        doubleValue = playbackPosition
+    }
+
+    override func mouseDown(with event: NSEvent) {
+        guard isEnabled, let trackKey, isNewMenuClick(event, in: self, openedAt: menuOpenedAt) else { return }
+        pressedTrackKey = trackKey
+        isTrackingMouse = true
+        defer {
+            isTrackingMouse = false
+            pressedTrackKey = nil
+            displayPlaybackPosition()
+        }
+        super.mouseDown(with: event)
+    }
+
+    func canSendSeek(for event: NSEvent?) -> Bool {
+        guard isEnabled, let trackKey, menuOpenedAt != nil else { return false }
+        if isTrackingMouse { return pressedTrackKey == trackKey }
+        // AppKit can deliver the status item's opening gesture to a custom
+        // menu view. Accept mouse actions only from the slider's own press.
+        switch event?.type {
+        case .leftMouseDown, .leftMouseDragged, .leftMouseUp: return false
+        default: return true
+        }
+    }
+}
 
 private final class CompactSliderCell: NSSliderCell {
     override var knobThickness: CGFloat { 10 }
@@ -583,17 +887,26 @@ private final class CompactSliderCell: NSSliderCell {
 private final class MenuPlayerView: NSView {
     private let artworkView = NSImageView()
     private let titleLabel = NSTextField(labelWithString: "Apple Music Lyrics")
-    private let subtitleLabel = NSTextField(labelWithString: "未播放歌曲")
-    private let previousButton = NSButton()
-    private let playPauseButton = NSButton()
-    private let nextButton = NSButton()
-    private let slider = NSSlider(value: 0, minValue: 0, maxValue: 1, target: nil, action: nil)
+    private let subtitleLabel = NSTextField(labelWithString: "Not Playing")
+    private let previousButton = MenuTransportButton()
+    private let playPauseButton = MenuTransportButton()
+    private let nextButton = MenuTransportButton()
+    private let slider = MenuSeekSlider()
     private let elapsedLabel = NSTextField(labelWithString: "0:00")
     private let remainingLabel = NSTextField(labelWithString: "-0:00")
 
     private var displayedTrackKey: String?
     private var displayedArtworkURL: URL?
     private var artworkTask: URLSessionDataTask?
+
+    var menuOpenedAt: TimeInterval? {
+        didSet {
+            slider.menuOpenedAt = menuOpenedAt
+            previousButton.menuOpenedAt = menuOpenedAt
+            playPauseButton.menuOpenedAt = menuOpenedAt
+            nextButton.menuOpenedAt = menuOpenedAt
+        }
+    }
 
     var onSeek: ((TimeInterval) -> Void)?
     var onPreviousTrack: (() -> Void)?
@@ -602,13 +915,13 @@ private final class MenuPlayerView: NSView {
     var onOpenMusic: (() -> Void)?
 
     override var intrinsicContentSize: NSSize {
-        NSSize(width: 410, height: 126)
+        NSSize(width: 360, height: 126)
     }
 
     init() {
-        super.init(frame: NSRect(x: 0, y: 0, width: 410, height: 126))
+        super.init(frame: NSRect(x: 0, y: 0, width: 360, height: 126))
         configure()
-        update(track: nil, message: "未播放歌曲")
+        update(track: nil, message: "Not Playing")
     }
 
     required init?(coder: NSCoder) {
@@ -648,29 +961,29 @@ private final class MenuPlayerView: NSView {
             view.addGestureRecognizer(
                 NSClickGestureRecognizer(target: self, action: #selector(openMusic))
             )
-            view.toolTip = "打开 Apple Music"
+            view.toolTip = "Open Apple Music"
             view.setAccessibilityRole(.button)
-            view.setAccessibilityLabel("打开 Apple Music")
+            view.setAccessibilityLabel("Open Apple Music")
         }
 
         configureButton(
             previousButton,
             symbol: "backward.fill",
-            toolTip: "上一首",
+            toolTip: "Previous",
             action: #selector(previousTrack),
             pointSize: 16
         )
         configureButton(
             playPauseButton,
             symbol: "play.fill",
-            toolTip: "播放",
+            toolTip: "Play",
             action: #selector(togglePlayPause),
             pointSize: 19
         )
         configureButton(
             nextButton,
             symbol: "forward.fill",
-            toolTip: "下一首",
+            toolTip: "Next",
             action: #selector(nextTrack),
             pointSize: 16
         )
@@ -691,7 +1004,7 @@ private final class MenuPlayerView: NSView {
         slider.isContinuous = false
         slider.target = self
         slider.action = #selector(seek(_:))
-        slider.toolTip = "播放进度"
+        slider.toolTip = "Playback Position"
 
         for label in [elapsedLabel, remainingLabel] {
             label.font = .monospacedDigitSystemFont(ofSize: 10, weight: .regular)
@@ -768,13 +1081,18 @@ private final class MenuPlayerView: NSView {
             artworkTask?.cancel()
             artworkTask = nil
             titleLabel.stringValue = "Apple Music Lyrics"
-            subtitleLabel.stringValue = message ?? "未播放歌曲"
+            subtitleLabel.stringValue = message ?? "Not Playing"
             setArtworkPlaceholder()
             for button in [previousButton, playPauseButton, nextButton] {
                 button.isEnabled = false
+                button.contentTintColor = NSColor.labelColor.withAlphaComponent(0.32)
             }
-            slider.isEnabled = false
-            slider.doubleValue = 0
+            playPauseButton.image = NSImage(
+                systemSymbolName: "play.fill",
+                accessibilityDescription: "Play"
+            )?.withSymbolConfiguration(.init(pointSize: 19, weight: .semibold))
+            playPauseButton.toolTip = "Play"
+            slider.updatePlayback(trackKey: nil, position: 0, duration: 0)
             elapsedLabel.stringValue = "0:00"
             remainingLabel.stringValue = "-0:00"
             return
@@ -793,9 +1111,10 @@ private final class MenuPlayerView: NSView {
 
         for button in [previousButton, playPauseButton, nextButton] {
             button.isEnabled = true
+            button.contentTintColor = NSColor.labelColor.withAlphaComponent(0.84)
         }
         let isPlaying = track.state == .playing
-        let playPauseToolTip = isPlaying ? "暂停" : "播放"
+        let playPauseToolTip = isPlaying ? "Pause" : "Play"
         playPauseButton.image = NSImage(
             systemSymbolName: isPlaying ? "pause.fill" : "play.fill",
             accessibilityDescription: playPauseToolTip
@@ -804,9 +1123,7 @@ private final class MenuPlayerView: NSView {
 
         let duration = max(0, track.duration)
         let position = min(duration, max(0, track.position))
-        slider.isEnabled = duration > 0
-        slider.maxValue = max(1, duration)
-        slider.doubleValue = position
+        slider.updatePlayback(trackKey: track.identityKey, position: position, duration: duration)
         elapsedLabel.stringValue = formatTime(position)
         remainingLabel.stringValue = "-" + formatTime(max(0, duration - position))
 
@@ -829,7 +1146,7 @@ private final class MenuPlayerView: NSView {
     private func setArtworkPlaceholder() {
         artworkView.image = NSImage(
             systemSymbolName: "music.note",
-            accessibilityDescription: "专辑封面"
+            accessibilityDescription: "Album Artwork"
         )?.withSymbolConfiguration(.init(pointSize: 26, weight: .medium))
         artworkView.contentTintColor = NSColor.secondaryLabelColor.withAlphaComponent(0.62)
         artworkView.layer?.backgroundColor = NSColor.white.withAlphaComponent(0.08).cgColor
@@ -869,13 +1186,15 @@ private final class MenuPlayerView: NSView {
         onNextTrack?()
     }
 
-    @objc private func seek(_ sender: NSSlider) {
+    @objc private func seek(_ sender: MenuSeekSlider) {
+        guard sender.canSendSeek(for: NSApp.currentEvent), sender.doubleValue.isFinite else { return }
         onSeek?(sender.doubleValue)
     }
 }
 
 // MARK: - Smooth menu bar karaoke
 
+/// Uses Core Animation for the highlight and horizontal scroll between playback samples.
 private final class KaraokeStatusTitleView: NSView {
     private struct TimedGlyph {
         let start: TimeInterval
@@ -893,278 +1212,369 @@ private final class KaraokeStatusTitleView: NSView {
         let glyphs: [TimedGlyph]
     }
 
-    private struct PreviousLine {
-        let text: String
-        let segments: [Segment]
-        let prefixLength: Int
-        let prefixWidth: CGFloat
-        let originX: CGFloat
-        let startedAt: CFTimeInterval
+    /// All layers belonging to one rendered lyric line.
+    private struct LineLayers {
+        let container: CALayer
+        let upcoming: CATextLayer
+        let sung: CATextLayer
+        let mask: CALayer
     }
 
     private static let lineTransitionDuration: CFTimeInterval = 0.33
+
     private let font = NSFont.menuBarFont(ofSize: 13)
     private var displayText = ""
     private var segments: [Segment] = []
     private var prefixLength = 0
+    private var prefixWidth: CGFloat = 0
+    private var textSize = CGSize.zero
     private var basePosition: TimeInterval = 0
     private var sampledAt: CFTimeInterval = 0
     private var isPlaying = false
-    private var displayTimer: Timer?
-    private var currentLineID: String?
-    private var renderedOriginX: CGFloat?
-    private var lastDrawTime: CFTimeInterval = 0
-    private var prefixWidth: CGFloat = 0
-    private var previousLine: PreviousLine?
+    private var displayedLine: LyricLine?
+    private var displayedTrackKey: String?
+    private var displayedPaused = false
+    private var displayedLimit = 0
+    private var laidOutSize = CGSize.zero
+    private var current: LineLayers?
+    private var retired: [(layer: CALayer, removeAt: CFTimeInterval)] = []
+    private var fadePurgeTimer: Timer?
     private var activeColor = AppPreferences.menuBarLyricsActiveColor
     private var inactiveColor = AppPreferences.menuBarLyricsInactiveColor
+    private var attributedCache: [String: (upcoming: NSAttributedString, sung: NSAttributedString)] = [:]
 
     override var isFlipped: Bool { true }
+
+    override init(frame frameRect: NSRect) {
+        super.init(frame: frameRect)
+        wantsLayer = true
+        layer?.backgroundColor = NSColor.clear.cgColor
+        layer?.contentsScale = Self.displayScale
+    }
+
+    required init?(coder: NSCoder) {
+        super.init(coder: coder)
+        wantsLayer = true
+        layer?.backgroundColor = NSColor.clear.cgColor
+        layer?.contentsScale = Self.displayScale
+    }
 
     override func hitTest(_ point: NSPoint) -> NSView? {
         nil
     }
 
     deinit {
-        displayTimer?.invalidate()
+        fadePurgeTimer?.invalidate()
+        removeAllLineLayers()
     }
+
+    private static var displayScale: CGFloat {
+        NSScreen.main?.backingScaleFactor ?? 2
+    }
+
+    // MARK: Public API
 
     func update(line: LyricLine, track: TrackInfo, limit: Int) -> String {
         let now = CACurrentMediaTime()
         let estimated = interpolatedPosition(at: now)
-        if currentLineID != line.id {
-            if currentLineID != nil,
-               !displayText.isEmpty,
-               !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
-                let textWidth = measuredWidth(of: displayText)
-                previousLine = PreviousLine(
-                    text: displayText,
-                    segments: segments,
-                    prefixLength: prefixLength,
-                    prefixWidth: prefixWidth,
-                    originX: renderedOriginX ?? horizontalOrigin(
-                        textWidth: textWidth,
-                        position: estimated,
-                        segments: segments,
-                        prefixWidth: prefixWidth
-                    ),
-                    startedAt: now
-                )
-            } else {
-                previousLine = nil
-            }
-            currentLineID = line.id
-            renderedOriginX = nil
-            lastDrawTime = now
+        let playing = track.state == .playing
+        let paused = track.state == .paused
+        let trackKey = track.identityKey
+        let lineChanged = displayedTrackKey != trackKey || displayedLine != line
+        let textChanged = lineChanged || displayedPaused != paused || displayedLimit != limit
+        if lineChanged {
+            retireCurrentLine(
+                fade: current != nil && !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
+            )
+            current = makeLineLayers()
         }
         let error = track.position - estimated
-        if isPlaying, abs(error) < 0.75 {
-            // Small sample corrections should not become visible motion.
-            basePosition = estimated + error * 0.06
-        } else {
+        let clockChanged = isPlaying != playing || abs(error) > (playing ? 0.12 : 0)
+        if clockChanged || lineChanged {
             basePosition = track.position
+            sampledAt = now
         }
-        sampledAt = now
-        isPlaying = track.state == .playing
+        isPlaying = playing
 
-        rebuildDisplay(line: line, paused: track.state == .paused, limit: limit)
-        if isPlaying || previousLine != nil {
-            activateTimer()
-        } else {
-            stopTimer()
+        if textChanged {
+            displayedLine = line
+            displayedTrackKey = trackKey
+            displayedPaused = paused
+            displayedLimit = limit
+            rebuildDisplay(line: line, paused: paused, limit: limit)
         }
-        needsDisplay = true
+        if clockChanged || textChanged || laidOutSize != bounds.size {
+            layoutLine(at: now)
+        }
         return displayText
     }
 
+    override func layout() {
+        super.layout()
+        if laidOutSize != bounds.size { layoutLine(at: CACurrentMediaTime()) }
+    }
+
     func deactivate() {
-        stopTimer()
+        fadePurgeTimer?.invalidate()
+        fadePurgeTimer = nil
+        removeAllLineLayers()
+        displayedLine = nil
+        displayedTrackKey = nil
         displayText = ""
         segments = []
-        currentLineID = nil
-        renderedOriginX = nil
-        previousLine = nil
+        prefixLength = 0
+        prefixWidth = 0
+        textSize = .zero
     }
 
     func reloadColors() {
         activeColor = AppPreferences.menuBarLyricsActiveColor
         inactiveColor = AppPreferences.menuBarLyricsInactiveColor
-        needsDisplay = true
+        attributedCache.removeAll()
+        guard let current else { return }
+        let upcoming = attributedUpcoming(for: displayText)
+        let sung = attributedSung(for: displayText)
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        current.upcoming.string = upcoming
+        current.sung.string = sung
+        CATransaction.commit()
     }
 
-    override func draw(_ dirtyRect: NSRect) {
-        super.draw(dirtyRect)
-        guard !displayText.isEmpty else { return }
+    // MARK: Layer construction
 
-        let textSize = NSSize(
-            width: measuredWidth(of: displayText),
-            height: measuredHeight(of: displayText)
-        )
-        let now = CACurrentMediaTime()
-        let position = interpolatedPosition(at: now)
-        let targetOriginX = horizontalOrigin(
-            textWidth: textSize.width,
-            position: position,
-            segments: segments,
-            prefixWidth: prefixWidth
-        )
-        let origin = NSPoint(
-            x: smoothedOrigin(target: targetOriginX, at: now),
-            y: floor((bounds.height - textSize.height) / 2)
-        )
+    private func makeLineLayers() -> LineLayers {
+        let noActions = [
+            "bounds": NSNull(),
+            "position": NSNull(),
+            "frame": NSNull(),
+            "opacity": NSNull(),
+            "string": NSNull(),
+        ]
+        let scale = Self.displayScale
 
-        if let previousLine {
-            let elapsed = now - previousLine.startedAt
-            let linearProgress = min(1, max(0, elapsed / Self.lineTransitionDuration))
-            let progress = linearProgress * linearProgress * (3 - 2 * linearProgress)
-            drawLine(
-                text: previousLine.text,
-                segments: previousLine.segments,
-                prefixLength: previousLine.prefixLength,
-                prefixWidth: previousLine.prefixWidth,
-                position: position,
-                origin: NSPoint(
-                    x: previousLine.originX,
-                    y: floor((bounds.height - measuredHeight(of: previousLine.text)) / 2)
-                ),
-                alpha: 1 - progress
-            )
-            drawLine(
-                text: displayText,
-                segments: segments,
-                prefixLength: prefixLength,
-                prefixWidth: prefixWidth,
-                position: position,
-                origin: origin,
-                alpha: progress
-            )
-            if linearProgress >= 1 {
-                self.previousLine = nil
-                if !isPlaying {
-                    stopTimer()
-                }
-            }
+        let container = CALayer()
+        container.anchorPoint = CGPoint(x: 0, y: 0)
+        container.isHidden = false
+        container.opacity = 1
+        container.contentsScale = scale
+        container.actions = noActions
+
+        let upcoming = CATextLayer()
+        upcoming.anchorPoint = CGPoint(x: 0, y: 0)
+        upcoming.isWrapped = false
+        upcoming.truncationMode = .none
+        upcoming.alignmentMode = .left
+        upcoming.contentsScale = scale
+        upcoming.backgroundColor = NSColor.clear.cgColor
+        upcoming.actions = noActions
+
+        let sung = CATextLayer()
+        sung.anchorPoint = CGPoint(x: 0, y: 0)
+        sung.isWrapped = false
+        sung.truncationMode = .none
+        sung.alignmentMode = .left
+        sung.contentsScale = scale
+        sung.backgroundColor = NSColor.clear.cgColor
+        sung.actions = noActions
+
+        let mask = CALayer()
+        mask.anchorPoint = CGPoint(x: 0, y: 0.5)
+        mask.backgroundColor = NSColor.black.cgColor
+        mask.contentsScale = scale
+        mask.actions = noActions
+        sung.mask = mask
+
+        container.addSublayer(upcoming)
+        container.addSublayer(sung)
+        layer?.addSublayer(container)
+        return LineLayers(
+            container: container,
+            upcoming: upcoming,
+            sung: sung,
+            mask: mask
+        )
+    }
+
+    private func retireCurrentLine(fade: Bool) {
+        guard let current else { return }
+        self.current = nil
+        if fade {
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            current.container.opacity = 0
+            CATransaction.commit()
+            let animation = CABasicAnimation(keyPath: "opacity")
+            animation.fromValue = 1
+            animation.toValue = 0
+            animation.duration = Self.lineTransitionDuration
+            current.container.add(animation, forKey: "fadeOut")
+            retired.append((current.container, CACurrentMediaTime() + Self.lineTransitionDuration))
+            scheduleFadePurge()
         } else {
-            drawLine(
-                text: displayText,
-                segments: segments,
-                prefixLength: prefixLength,
-                prefixWidth: prefixWidth,
-                position: position,
-                origin: origin,
-                alpha: 1
-            )
+            current.container.removeFromSuperlayer()
         }
     }
 
-    private func drawLine(
-        text: String,
+    private func scheduleFadePurge() {
+        guard fadePurgeTimer == nil, let deadline = retired.first?.removeAt else { return }
+        let timer = Timer(timeInterval: max(0.001, deadline - CACurrentMediaTime()), repeats: false) { [weak self] _ in
+            guard let self else { return }
+            self.fadePurgeTimer = nil
+            let now = CACurrentMediaTime()
+            self.retired.removeAll { entry in
+                guard now >= entry.removeAt else { return false }
+                entry.layer.removeFromSuperlayer()
+                return true
+            }
+            self.scheduleFadePurge()
+        }
+        fadePurgeTimer = timer
+        RunLoop.main.add(timer, forMode: .common)
+    }
+
+    private func removeAllLineLayers() {
+        current?.container.removeFromSuperlayer()
+        current = nil
+        for entry in retired { entry.layer.removeFromSuperlayer() }
+        retired.removeAll()
+    }
+
+    // MARK: Layout and animation
+
+    private func layoutLine(at now: CFTimeInterval) {
+        guard let current else { return }
+        laidOutSize = bounds.size
+        let position = interpolatedPosition(at: now)
+        let height = textSize.height
+        let width = textSize.width
+        let padding: CGFloat = 7
+        let y = floor((bounds.height - height) / 2)
+        let scrollable = width > bounds.width - padding * 2
+
+        // Sung fraction of the line at `position`; piecewise linear between
+        // glyph boundaries, which is exactly what the keyframes sample.
+        let lineEnd = segments.map(\.end).max() ?? position
+        let sungNow = Self.sungWidth(
+            segments: segments, prefixLength: prefixLength, prefixWidth: prefixWidth, position: position
+        )
+
+        current.container.removeAllAnimations()
+        current.mask.removeAllAnimations()
+
+        let duration = lineEnd - position
+        if isPlaying, duration > 0.05 {
+            let times = keyframeTimes(position: position, end: lineEnd)
+            let yOrigin = y
+            if scrollable {
+                let xValues = times.map {
+                    horizontalOrigin(textWidth: width, position: $0, segments: segments, prefixWidth: prefixWidth)
+                }
+                addKeyframes(
+                    to: current.container,
+                    keyPath: "position.x",
+                    times: times,
+                    values: xValues,
+                    duration: duration
+                )
+                current.container.position = CGPoint(x: xValues.last ?? 0, y: yOrigin)
+            } else {
+                current.container.position = CGPoint(x: floor((bounds.width - width) / 2), y: yOrigin)
+            }
+            let widthValues = times.map {
+                Self.sungWidth(
+                    segments: segments,
+                    prefixLength: prefixLength,
+                    prefixWidth: prefixWidth,
+                    position: $0
+                )
+            }
+            addKeyframes(
+                to: current.mask,
+                keyPath: "bounds.size.width",
+                times: times,
+                values: widthValues,
+                duration: duration
+            )
+            current.mask.bounds = CGRect(x: 0, y: 0, width: widthValues.last ?? sungNow, height: height)
+            current.mask.position = CGPoint(x: 0, y: height / 2)
+        } else {
+            let originX: CGFloat
+            if scrollable {
+                originX = horizontalOrigin(
+                    textWidth: width,
+                    position: position,
+                    segments: segments,
+                    prefixWidth: prefixWidth
+                )
+            } else {
+                originX = floor((bounds.width - width) / 2)
+            }
+            current.container.position = CGPoint(x: originX, y: y)
+            current.mask.bounds = CGRect(x: 0, y: 0, width: sungNow, height: height)
+            current.mask.position = CGPoint(x: 0, y: height / 2)
+        }
+    }
+
+    /// Sample times that capture every change in the piecewise-linear curves
+    /// the sung width and scroll position follow.
+    private func keyframeTimes(position: TimeInterval, end: TimeInterval) -> [TimeInterval] {
+        var times: [TimeInterval] = [position, end]
+        for segment in segments {
+            for candidate in [segment.start, segment.end] {
+                if candidate > position, candidate < end { times.append(candidate) }
+            }
+            for glyph in segment.glyphs {
+                if glyph.start > position, glyph.start < end { times.append(glyph.start) }
+                if glyph.end > position, glyph.end < end { times.append(glyph.end) }
+            }
+        }
+        times.sort()
+        var deduped: [TimeInterval] = []
+        for time in times where time > (deduped.last ?? -.infinity) + 0.001 {
+            deduped.append(time)
+        }
+        return deduped
+    }
+
+    private func addKeyframes(
+        to layer: CALayer,
+        keyPath: String,
+        times: [TimeInterval],
+        values: [CGFloat],
+        duration: CFTimeInterval
+    ) {
+        guard times.count == values.count, times.count >= 2, duration > 0 else { return }
+        let animation = CAKeyframeAnimation(keyPath: keyPath)
+        animation.values = values.map { NSNumber(value: Double($0)) }
+        animation.keyTimes = times.map { NSNumber(value: ($0 - times[0]) / duration) }
+        animation.calculationMode = .linear
+        animation.duration = duration
+        layer.add(animation, forKey: keyPath)
+    }
+
+    /// Width of the already-sung part of a line at `position`.
+    private static func sungWidth(
         segments: [Segment],
         prefixLength: Int,
         prefixWidth: CGFloat,
-        position: TimeInterval,
-        origin: NSPoint,
-        alpha: CGFloat
-    ) {
-        guard alpha > 0 else { return }
-
-        let paragraph = NSMutableParagraphStyle()
-        paragraph.lineBreakMode = .byClipping
-        let upcoming = NSAttributedString(
-            string: text,
-            attributes: [
-                .font: font,
-                .foregroundColor: inactiveColor,
-                .paragraphStyle: paragraph
-            ]
-        )
-        let sung = NSAttributedString(
-            string: text,
-            attributes: [
-                .font: font,
-                .foregroundColor: activeColor,
-                .paragraphStyle: paragraph
-            ]
-        )
-
-        NSGraphicsContext.saveGraphicsState()
-        NSGraphicsContext.current?.cgContext.setAlpha(alpha)
-        let timedGlyphs = segments.flatMap(\.glyphs)
-        guard !timedGlyphs.isEmpty else {
-            upcoming.draw(at: origin)
-            NSGraphicsContext.restoreGraphicsState()
-            return
-        }
-
-        if prefixLength > 0 {
-            draw(attributed: upcoming, offset: 0, width: prefixWidth, fraction: 1, at: origin)
-            draw(attributed: sung, offset: 0, width: prefixWidth, fraction: 1, at: origin)
-        }
+        position: TimeInterval
+    ) -> CGFloat {
+        var width: CGFloat = prefixLength > 0 ? prefixWidth : 0
         for segment in segments {
+            guard position > segment.start else { break }
             if segment.glyphs.isEmpty {
-                let duration = max(0.01, segment.end - segment.start)
-                let fraction = min(1, max(0, (position - segment.start) / duration))
-                draw(
-                    attributed: upcoming,
-                    offset: segment.offset,
-                    width: segment.width,
-                    fraction: 1,
-                    at: origin
-                )
-                guard fraction > 0 else { continue }
-                draw(
-                    attributed: sung,
-                    offset: segment.offset,
-                    width: segment.width,
-                    fraction: fraction,
-                    at: origin
-                )
+                let fraction = min(1, (position - segment.start) / max(0.01, segment.end - segment.start))
+                width = max(width, segment.offset + segment.width * CGFloat(fraction))
                 continue
             }
-
             for glyph in segment.glyphs {
-                let duration = max(0.01, glyph.end - glyph.start)
-                let fraction = min(1, max(0, (position - glyph.start) / duration))
-                draw(
-                    attributed: upcoming,
-                    offset: glyph.offset,
-                    width: glyph.width,
-                    fraction: 1,
-                    at: origin
-                )
-                guard fraction > 0 else { continue }
-                draw(
-                    attributed: sung,
-                    offset: glyph.offset,
-                    width: glyph.width,
-                    fraction: fraction,
-                    at: origin
-                )
+                guard position > glyph.start else { break }
+                let fraction = min(1, (position - glyph.start) / max(0.01, glyph.end - glyph.start))
+                width = max(width, glyph.offset + glyph.width * CGFloat(fraction))
             }
         }
-        NSGraphicsContext.restoreGraphicsState()
-    }
-
-    private func draw(
-        attributed: NSAttributedString,
-        offset: CGFloat,
-        width: CGFloat,
-        fraction: Double,
-        at origin: NSPoint
-    ) {
-        guard width > 0 else { return }
-
-        NSGraphicsContext.saveGraphicsState()
-        NSBezierPath(
-            rect: NSRect(
-                x: origin.x + offset,
-                y: origin.y,
-                width: width * fraction,
-                height: bounds.height
-            )
-        ).addClip()
-        attributed.draw(at: origin)
-        NSGraphicsContext.restoreGraphicsState()
+        return width
     }
 
     private func horizontalOrigin(
@@ -1197,27 +1607,11 @@ private final class KaraokeStatusTitleView: NSView {
         return floor(min(padding, max(minimum, desired)))
     }
 
-    private func measuredWidth(of text: String) -> CGFloat {
-        (text as NSString).size(withAttributes: [.font: font]).width
+    private func interpolatedPosition(at now: CFTimeInterval) -> TimeInterval {
+        basePosition + (isPlaying ? max(0, now - sampledAt) : 0)
     }
 
-    private func measuredHeight(of text: String) -> CGFloat {
-        (text as NSString).size(withAttributes: [.font: font]).height
-    }
-
-    private func smoothedOrigin(target: CGFloat, at now: CFTimeInterval) -> CGFloat {
-        guard let renderedOriginX else {
-            self.renderedOriginX = target
-            lastDrawTime = now
-            return target
-        }
-        let elapsed = min(0.05, max(1.0 / 240.0, now - lastDrawTime))
-        let blend = 1 - exp(-elapsed / 0.09)
-        let next = renderedOriginX + (target - renderedOriginX) * blend
-        self.renderedOriginX = next
-        lastDrawTime = now
-        return next
-    }
+    // MARK: Display text and segments
 
     private func rebuildDisplay(line: LyricLine, paused: Bool, limit: Int) {
         let prefix = paused ? "⏸ " : ""
@@ -1264,8 +1658,12 @@ private final class KaraokeStatusTitleView: NSView {
             let lastRange = result.rangeOfComposedCharacterSequence(at: result.length - 1)
             result.replaceCharacters(in: lastRange, with: "…")
             rebuilt = rebuilt.compactMap { segment in
-                guard NSMaxRange(segment.range) <= result.length else { return nil }
-                return segment
+                guard segment.range.location <= lastRange.location else { return nil }
+                guard NSMaxRange(segment.range) > lastRange.location else { return segment }
+                return Segment(
+                    range: NSRange(location: segment.range.location, length: result.length - segment.range.location),
+                    start: segment.start, end: segment.end, offset: 0, width: 0, glyphs: []
+                )
             }
         }
 
@@ -1299,6 +1697,46 @@ private final class KaraokeStatusTitleView: NSView {
                 from: NSRange(location: 0, length: prefixLength)
             ).size().width
             : 0
+
+        textSize = metrics.size()
+        upcomingAttributed = makeAttributedString(for: displayText, color: inactiveColor)
+        sungAttributed = makeAttributedString(for: displayText, color: activeColor)
+        attributedCache[displayText] = (upcomingAttributed, sungAttributed)
+        if attributedCache.count > 8 { attributedCache.removeAll(keepingCapacity: true) }
+        if let current {
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            current.upcoming.string = upcomingAttributed
+            current.sung.string = sungAttributed
+            current.upcoming.frame = CGRect(x: 0, y: 0, width: textSize.width, height: textSize.height)
+            current.sung.frame = current.upcoming.frame
+            current.mask.bounds = CGRect(x: 0, y: 0, width: 0, height: textSize.height)
+            current.mask.position = CGPoint(x: 0, y: textSize.height / 2)
+            current.container.bounds = CGRect(x: 0, y: 0, width: textSize.width, height: textSize.height)
+            CATransaction.commit()
+        }
+    }
+
+    private var upcomingAttributed = NSAttributedString()
+    private var sungAttributed = NSAttributedString()
+
+    private func attributedUpcoming(for text: String) -> NSAttributedString {
+        if let cached = attributedCache[text] { return cached.upcoming }
+        return makeAttributedString(for: text, color: inactiveColor)
+    }
+
+    private func attributedSung(for text: String) -> NSAttributedString {
+        if let cached = attributedCache[text] { return cached.sung }
+        return makeAttributedString(for: text, color: activeColor)
+    }
+
+    private func makeAttributedString(for text: String, color: NSColor) -> NSAttributedString {
+        let paragraph = NSMutableParagraphStyle()
+        paragraph.lineBreakMode = .byClipping
+        return NSAttributedString(
+            string: text,
+            attributes: [.font: font, .foregroundColor: color, .paragraphStyle: paragraph]
+        )
     }
 
     private func timedGlyphs(
@@ -1336,23 +1774,5 @@ private final class KaraokeStatusTitleView: NSView {
                 width: width
             )
         }
-    }
-
-    private func activateTimer() {
-        guard displayTimer == nil, isPlaying || previousLine != nil else { return }
-        let timer = Timer(timeInterval: 1.0 / 60.0, repeats: true) { [weak self] _ in
-            self?.needsDisplay = true
-        }
-        displayTimer = timer
-        RunLoop.main.add(timer, forMode: .common)
-    }
-
-    private func stopTimer() {
-        displayTimer?.invalidate()
-        displayTimer = nil
-    }
-
-    private func interpolatedPosition(at now: CFTimeInterval) -> TimeInterval {
-        basePosition + (isPlaying ? max(0, now - sampledAt) : 0)
     }
 }

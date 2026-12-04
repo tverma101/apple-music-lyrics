@@ -19,6 +19,7 @@ https://github.com/user-attachments/assets/0540ded7-f40e-46ad-a44f-2382c24b169a
 
 - Native AppKit menu bar app with no Dock icon
 - Word-timed karaoke highlighting from Apple Music TTML
+- English fallback translations generated on-device when Apple has no translation
 - Smooth 60 fps status bar highlighting between playback samples
 - Adaptive status bar width for MacBooks and notched displays
 - Long lines scroll inside the status item instead of hiding other menu bar icons
@@ -47,6 +48,9 @@ Music.app --AppleScript--> track metadata and playback position
     +--local CFNetwork cache--> Apple catalog JSON + word-timed TTML
                                       |
                                       v
+                         English fallback if Apple translation is missing
+                                      |
+                                      v
                          status bar and floating lyrics
 ```
 
@@ -71,7 +75,10 @@ Arbitrary imported local files are not guaranteed to work. A local track only
 works when Music.app has also cached a matching Apple catalog `syllable-lyrics`
 response. Cache entries may be evicted by macOS at any time.
 
-Building from source additionally requires Swift 5.9 or Xcode 15 or later.
+Building from source requires Swift 5.9 or Xcode 15 or later and a stable Rust toolchain with Cargo.
+The app links the Rust lyrics backend into the main executable. The backend handles Apple Music
+cache reads, lyrics parsing, matching, and export. Music.app automation and the macOS
+translation framework are integrated through Swift.
 
 ## Build And Run
 
@@ -219,6 +226,8 @@ before sharing and may remove any metadata they do not want to disclose.
 Run deterministic parser and provider tests:
 
 ```bash
+cargo test --locked --manifest-path Backend/Cargo.toml --target-dir .build/rust
+./scripts/build-backend.sh
 swift test
 ```
 
@@ -235,22 +244,24 @@ No copyrighted lyrics are stored in the test fixtures.
 ## Project Layout
 
 ```text
+Backend/                                Rust lyrics backend
 Sources/AppleMusicLyrics/
   AppMain.swift                         App entry point
   AppDelegate.swift                     Polling and application state
   NowPlayingService.swift               Music.app AppleScript integration
   AppleMusicCacheLyricsProvider.swift   Cache index and track matching
-  AppleTTMLParser.swift                 TTML line and word timing parser
+  RustLyricsBackend.swift              Swift bindings for the Rust lyrics backend
+  OnDeviceLyricsTranslator.swift        English translation fallback
   KaraokeRenderer.swift                 Floating-panel highlighting
   MenuBarController.swift               Status item and smooth title renderer
   FloatingLyricsWindow.swift            Floating lyrics panel
-  LyricsService.swift                   Apple-only lyrics service
+  LyricsService.swift                   Lyrics source selection and translation
   Models.swift                          Shared data models
   AppPreferences.swift                  UserDefaults preferences
   DiagnosticLogger.swift               Bounded local troubleshooting log
   AppleScriptRunner.swift               AppleScript execution helper
 
-Tests/AppleMusicLyricsTests/             Unit and opt-in integration tests
+Tests/AppleMusicLyricsTests/             Unit, translation, and opt-in integration tests
 Resources/AppIcon.png                    App icon source image
 Resources/AppIcon.icns                   macOS application bundle icon
 scripts/run.sh                           Release build and direct launch
@@ -267,6 +278,16 @@ scripts/create-release-artifacts.sh      Universal ZIP and DMG creation
 - A cache miss is not automatically fetched by this app; it only rescans locally.
 - Status bar items cannot use the application-menu area to the left of a MacBook notch.
 - The app bundle is ad-hoc signed for local use, not notarized for distribution.
+
+## English translations
+
+When Apple Music's cached lyrics do not include an English translation, the
+overlay detects the lyric language and uses Apple's Translation framework with
+an installed language pair. The original Apple lyric text and TTML timestamps
+remain unchanged; translated text appears beneath each timed line. Lyrics are
+not sent to a third-party translation service. Translation requires macOS 26 or
+later and an installed source-to-English language pair. Apple-provided
+translations take precedence.
 
 ## Contributing
 

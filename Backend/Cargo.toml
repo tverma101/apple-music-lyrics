@@ -1,0 +1,15 @@
+[package]
+name = "lyrics_backend"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[lib]
+crate-type = ["staticlib"]
+
+[dependencies]
+quick-xml = "=0.39.4"
+rusqlite = "=0.32.1"
+
+[profile.release]
+panic = "abort"

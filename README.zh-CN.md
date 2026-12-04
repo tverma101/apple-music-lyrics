@@ -68,7 +68,7 @@ Music.app --AppleScript--> 歌曲信息和播放位置
 匹配的 Apple Catalog `syllable-lyrics` 响应时，才可能显示歌词。macOS 也可能
 随时清理这些缓存。
 
-从源码构建还需要 Swift 5.9 或 Xcode 15 及更高版本。
+从源码构建还需要 Swift 5.9 或 Xcode 15 及更高版本，以及带 Cargo 的稳定版 Rust 工具链。
 
 ## 构建和运行
 
@@ -206,6 +206,8 @@ macOS 版本、缓存候选数量、解析结果、当前歌曲名和歌手等�
 运行确定性的解析器和数据源测试：
 
 ```bash
+cargo test --locked --manifest-path Backend/Cargo.toml --target-dir .build/rust
+./scripts/build-backend.sh
 swift test
 ```
 

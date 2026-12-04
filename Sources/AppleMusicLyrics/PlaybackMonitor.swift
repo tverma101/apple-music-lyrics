@@ -1,4 +1,4 @@
-import Foundation
+import AppKit
 import QuartzCore
 
 /// Produces low-frequency authoritative samples from Music.app. Visual
@@ -11,7 +11,17 @@ final class PlaybackMonitor {
         case failure(Error)
     }
 
-    private static let sampleInterval: TimeInterval = 0.25
+    /// Positions between samples are interpolated by the views, so Music is
+    /// asked once a second while playing and every two seconds otherwise.
+    /// Every sample also costs Music.app CPU to answer the AppleScript.
+    /// Play, pause and track changes arrive at once through Music's
+    /// `playerInfo` notification instead of waiting for the next sample.
+    private static let playingInterval: TimeInterval = 1.0
+    private static let idleInterval: TimeInterval = 2.0
+    private var currentInterval: TimeInterval = 0
+    private var playerInfoObserver: NSObjectProtocol?
+    private var workspaceObservers: [NSObjectProtocol] = []
+    private static let musicBundleID = "com.apple.Music"
     private static let helperName = "AppleMusicLyricsPlaybackHelper"
 
     private struct HelperResponse: Decodable {
@@ -22,6 +32,7 @@ final class PlaybackMonitor {
         let duration: TimeInterval?
         let position: TimeInterval?
         let state: String?
+        let sampledAt: TimeInterval?
         let error: String?
     }
 
@@ -31,48 +42,125 @@ final class PlaybackMonitor {
     private var helperOutput: Pipe?
     private var responseBuffer = Data()
     private var requestStartedAt: CFTimeInterval?
+    private var pendingSample = false
     private var isStopping = false
+    private let decoder = JSONDecoder()
 
     var onUpdate: ((Update) -> Void)?
 
     func start() {
-        guard timer == nil else { return }
+        guard playerInfoObserver == nil else { return }
         isStopping = false
-        startHelperIfNeeded()
-
-        let timer = Timer(timeInterval: Self.sampleInterval, repeats: true) { [weak self] _ in
+        playerInfoObserver = DistributedNotificationCenter.default().addObserver(
+            forName: Notification.Name("com.apple.Music.playerInfo"),
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
             self?.sampleNow()
         }
-        timer.tolerance = 0.04
-        self.timer = timer
-
-        // Menu tracking switches the main run loop out of its default mode.
-        // Sampling through the helper is asynchronous, so keep it active while
-        // the status menu is open to update its playback controls and lyrics.
-        RunLoop.main.add(timer, forMode: .common)
+        let workspace = NSWorkspace.shared.notificationCenter
+        workspaceObservers = [NSWorkspace.didLaunchApplicationNotification, NSWorkspace.didTerminateApplicationNotification].map { name in
+            workspace.addObserver(forName: name, object: nil, queue: .main) { [weak self] event in
+                guard let app = event.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication,
+                      app.bundleIdentifier == Self.musicBundleID else { return }
+                if name == NSWorkspace.didTerminateApplicationNotification && !Self.musicIsRunning {
+                    self?.musicDidQuit()
+                } else {
+                    self?.sampleNow()
+                }
+            }
+        }
         sampleNow()
+    }
+
+    private static var musicIsRunning: Bool {
+        !NSRunningApplication.runningApplications(withBundleIdentifier: musicBundleID).isEmpty
+    }
+
+    private func stopPolling() {
+        timer?.invalidate()
+        timer = nil
+        currentInterval = 0
+    }
+
+    private func musicDidQuit() {
+        guard !isStopping else { return }
+        stopPolling()
+        stopHelper()
+        onUpdate?(.musicNotRunning)
     }
 
     func stop() {
         isStopping = true
-        timer?.invalidate()
-        timer = nil
+        stopPolling()
+        if let playerInfoObserver {
+            DistributedNotificationCenter.default().removeObserver(playerInfoObserver)
+        }
+        playerInfoObserver = nil
+        let workspace = NSWorkspace.shared.notificationCenter
+        for observer in workspaceObservers {
+            workspace.removeObserver(observer)
+        }
+        workspaceObservers.removeAll()
         stopHelper()
     }
 
+    private func schedule(interval: TimeInterval) {
+        guard !isStopping, interval != currentInterval else { return }
+        timer?.invalidate()
+        currentInterval = interval
+        let timer = Timer(timeInterval: interval, repeats: true) { [weak self] _ in
+            self?.sampleNow(queueIfBusy: false)
+        }
+        timer.tolerance = interval * 0.1
+        self.timer = timer
+        // Menu tracking switches the main run loop out of its default mode.
+        // Sampling through the helper is asynchronous, so keep it active while
+        // the status menu is open to update its playback controls and lyrics.
+        RunLoop.main.add(timer, forMode: .common)
+    }
+
     func sampleNow() {
+        sampleNow(queueIfBusy: true)
+    }
+
+    /// A periodic tick that finds a request still in flight simply waits for
+    /// it, while an explicit request (a seek, a track change, a notification)
+    /// is remembered so it runs as soon as the helper answers.
+    private func sampleNow(queueIfBusy: Bool) {
+        guard !isStopping else { return }
+        if timer == nil {
+            guard Self.musicIsRunning else {
+                musicDidQuit()
+                return
+            }
+            schedule(interval: Self.idleInterval)
+        }
         if let requestStartedAt {
-            guard CACurrentMediaTime() - requestStartedAt > 2 else { return }
+            guard CACurrentMediaTime() - requestStartedAt > 2 else {
+                if queueIfBusy { pendingSample = true }
+                return
+            }
+            onUpdate?(.failure(PlaybackMonitorError.helper("Music playback request timed out")))
             stopHelper()
         }
         startHelperIfNeeded()
         guard let input = helperInput?.fileHandleForWriting else { return }
         requestStartedAt = CACurrentMediaTime()
-        input.write(Data("sample\n".utf8))
+        do {
+            try input.write(contentsOf: Data("sample\n".utf8))
+        } catch {
+            stopHelper()
+            onUpdate?(.failure(error))
+        }
     }
 
     private func startHelperIfNeeded() {
-        guard helperProcess == nil, let helperURL else { return }
+        guard helperProcess == nil else { return }
+        guard let helperURL else {
+            onUpdate?(.failure(PlaybackMonitorError.helper("Playback helper executable is missing")))
+            return
+        }
 
         let process = Process()
         let input = Pipe()
@@ -81,17 +169,26 @@ final class PlaybackMonitor {
         process.standardInput = input
         process.standardOutput = output
         process.standardError = FileHandle.nullDevice
-        output.fileHandleForReading.readabilityHandler = { [weak self] handle in
+        // A dead helper would otherwise raise SIGPIPE and terminate the app.
+        _ = fcntl(input.fileHandleForWriting.fileDescriptor, F_SETNOSIGPIPE, 1)
+        output.fileHandleForReading.readabilityHandler = { [weak self, weak process] handle in
             let data = handle.availableData
             guard !data.isEmpty else { return }
             DispatchQueue.main.async {
-                self?.consume(data)
+                guard let self, let process, self.helperProcess === process else { return }
+                self.consume(data)
             }
         }
-        process.terminationHandler = { [weak self] _ in
+        process.terminationHandler = { [weak self, weak process] _ in
             DispatchQueue.main.async {
-                guard let self, !self.isStopping else { return }
+                guard let self, !self.isStopping,
+                      let process, self.helperProcess === process else { return }
                 self.stopHelper()
+                // The next scheduled sample starts a fresh helper; only the
+                // failure is reported here.
+                self.onUpdate?(.failure(
+                    PlaybackMonitorError.helper("Music playback helper exited unexpectedly")
+                ))
             }
         }
 
@@ -117,6 +214,7 @@ final class PlaybackMonitor {
         helperOutput = nil
         responseBuffer.removeAll(keepingCapacity: true)
         requestStartedAt = nil
+        pendingSample = false
     }
 
     private func consume(_ data: Data) {
@@ -125,15 +223,21 @@ final class PlaybackMonitor {
             let line = responseBuffer[..<newline]
             responseBuffer.removeSubrange(...newline)
             guard !line.isEmpty,
-                  let response = try? JSONDecoder().decode(HelperResponse.self, from: line) else {
+                  let response = try? decoder.decode(HelperResponse.self, from: line) else {
                 continue
             }
             requestStartedAt = nil
             deliver(response)
         }
+        if pendingSample, requestStartedAt == nil {
+            pendingSample = false
+            sampleNow()
+        }
     }
 
     private func deliver(_ response: HelperResponse) {
+        let state = response.state.map(PlayerState.init(appleScriptValue:))
+        schedule(interval: response.kind == "track" && state == .playing ? Self.playingInterval : Self.idleInterval)
         switch response.kind {
         case "track":
             guard let title = response.title,
@@ -141,7 +245,9 @@ final class PlaybackMonitor {
                   let album = response.album,
                   let duration = response.duration,
                   let position = response.position,
-                  let state = response.state else { return }
+                  let state else { return }
+            let delay = response.sampledAt.map { max(0, CACurrentMediaTime() - $0) } ?? 0
+            let elapsed = position + (state == .playing ? delay : 0)
             onUpdate?(
                 .track(
                     TrackInfo(
@@ -149,15 +255,15 @@ final class PlaybackMonitor {
                         artist: artist,
                         album: album,
                         duration: duration,
-                        position: position,
-                        state: PlayerState(appleScriptValue: state)
+                        position: duration > 0 ? min(elapsed, duration) : elapsed,
+                        state: state
                     )
                 )
             )
         case "stopped":
             onUpdate?(.stopped)
         case "musicNotRunning":
-            onUpdate?(.musicNotRunning)
+            if !Self.musicIsRunning { musicDidQuit() }
         default:
             onUpdate?(.failure(PlaybackMonitorError.helper(response.error ?? "Unknown helper error")))
         }
