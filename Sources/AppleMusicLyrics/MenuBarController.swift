@@ -1085,7 +1085,13 @@ private final class MenuPlayerView: NSView {
             setArtworkPlaceholder()
             for button in [previousButton, playPauseButton, nextButton] {
                 button.isEnabled = false
+                button.contentTintColor = NSColor.labelColor.withAlphaComponent(0.32)
             }
+            playPauseButton.image = NSImage(
+                systemSymbolName: "play.fill",
+                accessibilityDescription: "Play"
+            )?.withSymbolConfiguration(.init(pointSize: 19, weight: .semibold))
+            playPauseButton.toolTip = "Play"
             slider.updatePlayback(trackKey: nil, position: 0, duration: 0)
             elapsedLabel.stringValue = "0:00"
             remainingLabel.stringValue = "-0:00"
@@ -1105,6 +1111,7 @@ private final class MenuPlayerView: NSView {
 
         for button in [previousButton, playPauseButton, nextButton] {
             button.isEnabled = true
+            button.contentTintColor = NSColor.labelColor.withAlphaComponent(0.84)
         }
         let isPlaying = track.state == .playing
         let playPauseToolTip = isPlaying ? "Pause" : "Play"
