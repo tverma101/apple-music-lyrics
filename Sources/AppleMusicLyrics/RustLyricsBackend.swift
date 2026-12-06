@@ -3,11 +3,6 @@ import Foundation
 
 /// Copies borrowed Rust results into the app's existing Swift model types.
 enum RustLyricsBackend {
-    struct CacheRow {
-        let isFile: Bool
-        let payload: Data
-    }
-
     struct CacheError: LocalizedError {
         let message: String
 
@@ -41,9 +36,13 @@ enum RustLyricsBackend {
         }
     }
 
-    private final class CacheRows {
-        var rows: [CacheRow] = []
+    private final class CacheVisitor {
+        let visit: (Bool, UnsafeRawBufferPointer) -> Bool
         var error: String?
+
+        init(visit: @escaping (Bool, UnsafeRawBufferPointer) -> Bool) {
+            self.visit = visit
+        }
     }
 
     private static let appendLine: AMLLineCallback = { context, pointer in
@@ -101,26 +100,35 @@ enum RustLyricsBackend {
         return output.value
     }
 
-    static func cacheRows(at url: URL, limit: UInt32) throws -> [CacheRow] {
-        let output = CacheRows()
-        let valid = withExtendedLifetime(output) {
-            url.withUnsafeFileSystemRepresentation { path in
-                guard let path else { return false }
-                return aml_query_cache(
-                    path, limit, Unmanaged.passUnretained(output).toOpaque(),
-                    { context, isFile, payload in
-                        let output = Unmanaged<CacheRows>.fromOpaque(context!).takeUnretainedValue()
-                        let data = Data(bytes: payload.bytes!, count: payload.length)
-                        output.rows.append(CacheRow(isFile: isFile, payload: data))
-                    },
-                    { context, error in
-                        Unmanaged<CacheRows>.fromOpaque(context!).takeUnretainedValue().error = RustLyricsBackend.decode(error)
-                    }
-                )
+    /// The payload is valid only during the visit. Return false to stop the scan.
+    static func visitCacheRows(
+        at url: URL,
+        limit: UInt32,
+        visit: (Bool, UnsafeRawBufferPointer) -> Bool
+    ) throws {
+        try withoutActuallyEscaping(visit) { visit in
+            let visitor = CacheVisitor(visit: visit)
+            let valid = withExtendedLifetime(visitor) {
+                url.withUnsafeFileSystemRepresentation { path in
+                    guard let path else { return false }
+                    return aml_query_cache(
+                        path, limit, Unmanaged.passUnretained(visitor).toOpaque(),
+                        { context, isFile, payload in
+                            let visitor = Unmanaged<CacheVisitor>.fromOpaque(context!).takeUnretainedValue()
+                            return visitor.visit(
+                                isFile,
+                                UnsafeRawBufferPointer(start: payload.bytes, count: payload.length)
+                            )
+                        },
+                        { context, error in
+                            Unmanaged<CacheVisitor>.fromOpaque(context!).takeUnretainedValue().error =
+                                RustLyricsBackend.decode(error)
+                        }
+                    )
+                }
             }
+            guard valid else { throw CacheError(message: visitor.error ?? "Invalid cache database path") }
         }
-        guard valid else { throw CacheError(message: output.error ?? "Invalid cache database path") }
-        return output.rows
     }
 
     static func export(

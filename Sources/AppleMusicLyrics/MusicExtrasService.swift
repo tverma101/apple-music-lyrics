@@ -276,13 +276,13 @@ final class MusicExtrasService: @unchecked Sendable {
 
     /// Decodes artwork straight to a bounded bitmap. Music hands over the
     /// original file, often 3000 px or more, which as a full bitmap is ~36 MB.
-    static func decodeArtwork(_ data: Data) -> NSImage? {
+    static func decodeArtwork(_ data: Data, maximumPixels: Int = maxArtworkPixels) -> NSImage? {
         guard let source = CGImageSourceCreateWithData(data as CFData, nil) else { return nil }
         let options: [CFString: Any] = [
             kCGImageSourceCreateThumbnailFromImageAlways: true,
             kCGImageSourceCreateThumbnailWithTransform: true,
             kCGImageSourceShouldCacheImmediately: true,
-            kCGImageSourceThumbnailMaxPixelSize: maxArtworkPixels
+            kCGImageSourceThumbnailMaxPixelSize: maximumPixels
         ]
         guard let cgImage = CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary) else {
             return nil

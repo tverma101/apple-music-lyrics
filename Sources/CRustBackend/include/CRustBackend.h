@@ -36,7 +36,8 @@ typedef struct {
 // All views returned through callbacks are borrowed for that call.
 typedef void (*AMLLineCallback)(void *, const AMLLine *);
 typedef void (*AMLBytesCallback)(void *, AMLBytes);
-typedef void (*AMLCacheCallback)(void *, bool is_file, AMLBytes);
+// Return false to stop visiting cache rows successfully.
+typedef bool (*AMLCacheCallback)(void *, bool is_file, AMLBytes);
 
 bool aml_parse_ttml(AMLBytes content, AMLBytes languages,
                     void *context, AMLLineCallback emit, bool *has_timed_spans);

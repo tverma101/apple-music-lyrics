@@ -9,7 +9,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var userFilesWatcher: DirectoryWatcher?
     private let uiState = AppUIState()
     private lazy var menuBar = MenuBarController(state: uiState)
-    private lazy var floating = FloatingLyricsController(state: uiState)
+    private var floating: FloatingLyricsController?
     private lazy var settingsWindow = SettingsWindowController(state: uiState)
     private let playbackMonitor = PlaybackMonitor()
     private let lyricsService = LyricsService()
@@ -49,19 +49,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             self?.checkForUpdates(manual: true)
         }
         uiState.onFloatingStyleChanged = { [weak self] in
-            self?.floating.reloadLyricsStyle()
+            self?.floating?.reloadLyricsStyle()
         }
         uiState.onFloatingAppearanceChanged = { [weak self] in
-            self?.floating.applyAppearancePreferences()
+            self?.floating?.applyAppearancePreferences()
         }
         uiState.onFloatingSpaceChanged = { [weak self] in
-            self?.floating.applySpacePreferences()
+            self?.floating?.applySpacePreferences()
         }
         uiState.onFloatingSupplementaryChanged = { [weak self] in
-            self?.floating.applySupplementaryPreferences()
+            self?.floating?.applySupplementaryPreferences()
         }
         uiState.onSelectFloatingMode = { [weak self] mode in
-            self?.floating.applyMode(mode, animated: true)
+            self?.floating?.applyMode(mode, animated: true)
         }
         uiState.onMenuBarColorsChanged = { [weak self] in
             self?.menuBar.reloadColors()
@@ -71,13 +71,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             self.menuBar.apply(status: self.uiState.status)
         }
         uiState.onToggleFloating = { [weak self] in
-            self?.floating.toggle()
+            self?.floatingController().toggle()
         }
         uiState.onToggleFloatingLock = { [weak self] in
-            self?.floating.toggleLocked()
+            self?.floatingController().toggleLocked()
         }
         uiState.onToggleFloatingClickThrough = { [weak self] in
-            self?.floating.toggleClickThrough()
+            self?.floatingController().toggleClickThrough()
         }
         uiState.onSeek = { [weak self] position in
             self?.playbackController.seek(to: position) {
@@ -120,26 +120,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             NSApp.terminate(nil)
         }
 
-        floating.onSeek = { [weak self] position in
-            self?.playbackController.seek(to: position) {
-                self?.playbackMonitor.sampleNow()
-            }
-        }
-        globalHotKeys.onToggleFloating = { [weak self] in
-            self?.floating.toggle()
-        }
-        globalHotKeys.onToggleLock = { [weak self] in
-            self?.floating.toggleLocked()
-        }
-
-        floating.onVisibilityChanged = { [weak self] visible in
-            AppPreferences.floatingLyricsVisible = visible
-            self?.uiState.floatingVisible = visible
-        }
-        floating.onInteractionChanged = { [weak self] locked, clickThrough in
-            self?.uiState.floatingLocked = locked
-            self?.uiState.floatingClickThrough = clickThrough
-        }
+        globalHotKeys.onToggleFloating = uiState.onToggleFloating
+        globalHotKeys.onToggleLock = uiState.onToggleFloatingLock
 
         globalHotKeys.onToggleImmersive = { [weak self] in
             self?.immersive.toggle()
@@ -149,13 +131,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
         configureImmersive()
 
-        let showFloating = AppPreferences.floatingLyricsVisible
-        floating.setVisible(showFloating)
-        uiState.floatingVisible = showFloating
-        uiState.floatingLocked = AppPreferences.floatingLyricsLocked
-        uiState.floatingClickThrough = AppPreferences.floatingLyricsClickThrough
-
         apply(.idle)
+        if AppPreferences.floatingLyricsVisible {
+            floatingController().show()
+        }
         playbackMonitor.start()
         if CommandLine.arguments.contains("--full-screen-lyrics") {
             DispatchQueue.main.async { self.immersive.show() }
@@ -176,6 +155,33 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         logger.info("Application terminating")
         updateTask?.cancel()
         playbackMonitor.stop()
+    }
+
+    private func floatingController() -> FloatingLyricsController {
+        if let floating { return floating }
+        let controller = FloatingLyricsController(state: uiState)
+        controller.onSeek = { [weak self] position in
+            self?.playbackController.seek(to: position) {
+                self?.playbackMonitor.sampleNow()
+            }
+        }
+        controller.onVisibilityChanged = { [weak self] visible in
+            AppPreferences.floatingLyricsVisible = visible
+            self?.uiState.floatingVisible = visible
+        }
+        controller.onInteractionChanged = { [weak self] locked, clickThrough in
+            self?.uiState.floatingLocked = locked
+            self?.uiState.floatingClickThrough = clickThrough
+        }
+        let status = uiState.status
+        if case .showing(let track, let lyrics, let line) = status,
+           let latestTrack, latestTrack.identityKey == track.identityKey {
+            controller.apply(status: .showing(track: latestTrack, lyrics: lyrics, currentLine: line))
+        } else {
+            controller.apply(status: status)
+        }
+        floating = controller
+        return controller
     }
 
     // MARK: - Updates
@@ -478,7 +484,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
         model.onShowCompactLyrics = { [weak self] in
             self?.immersive.hide()
-            self?.floating.setVisible(true)
+            self?.floatingController().show()
         }
         model.onRevealLyricsFolder = { [weak self] in
             self?.revealUserLyricsFolder()
@@ -546,7 +552,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         if case .showing(let track, let lyrics, let currentLine) = status {
             if lastTrackKeyForUI == track.identityKey, lastDisplayedLine == currentLine {
                 menuBar.updateKaraokeProgress(track: track, lyrics: lyrics)
-                floating.updateHighlight(for: track, lyrics: lyrics)
+                floating?.updateHighlight(for: track, lyrics: lyrics)
                 return
             }
             lastTrackKeyForUI = track.identityKey
@@ -558,7 +564,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
         uiState.apply(status: status)
         menuBar.apply(status: status)
-        floating.apply(status: status)
+        floating?.apply(status: status)
     }
 
     // MARK: - Lyrics export

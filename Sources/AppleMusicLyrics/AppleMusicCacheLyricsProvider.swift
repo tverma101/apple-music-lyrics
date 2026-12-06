@@ -34,31 +34,21 @@ final class AppleMusicCacheLyricsProvider: @unchecked Sendable {
 
         let metadataMatcher = TrackMetadataMatcher(track: track)
         let decoder = JSONDecoder()
-        let candidates = candidates()
         logger.info(
-            "Lyrics lookup started; track=\(track.displayName); duration=\(Int(track.duration.rounded())); "
-                + "candidates=\(candidates.count)"
+            "Lyrics lookup started; track=\(track.displayName); duration=\(Int(track.duration.rounded()))"
         )
-        for candidate in candidates {
-            if shouldCancel() {
-                logger.info("Lyrics lookup cancelled before completion")
-                return .empty
-            }
-            guard let data = candidate.data() else {
-                continue
-            }
+        func scan(_ data: Data?) -> Bool {
+            guard !shouldCancel() else { return false }
+            guard let data else { return true }
             readableCandidates += 1
             guard let response = try? decoder.decode(CatalogResponse.self, from: data) else {
                 decodeFailures += 1
-                continue
+                return true
             }
             decodedResponses += 1
 
             for song in response.data {
-                if shouldCancel() {
-                    logger.info("Lyrics lookup cancelled before completion")
-                    return .empty
-                }
+                guard !shouldCancel() else { return false }
                 songsExamined += 1
                 guard song.relationships?.syllableLyrics?.data.first?.attributes.ttmlLocalizations != nil,
                       let match = metadataMatcher.match(song.attributes) else {
@@ -70,7 +60,32 @@ final class AppleMusicCacheLyricsProvider: @unchecked Sendable {
             }
 
             // Exact metadata plus duration is definitive; candidates are newest first.
-            if best?.match.score ?? 0 >= 180 { break }
+            return (best?.match.score ?? 0) < 180
+        }
+
+        var indexedPaths: Set<URL> = []
+        if !shouldCancel() {
+            visitIndexedRows { isFile, payload in
+                guard !shouldCancel() else { return false }
+                if isFile {
+                    guard let name = String(bytes: payload, encoding: .utf8),
+                          let url = cacheFileURL(named: name) else { return true }
+                    indexedPaths.insert(url)
+                    return scan(try? Data(contentsOf: url, options: .mappedIfSafe))
+                }
+                return scan(Data(payload))
+            }
+        }
+
+        // Scan recent files only if the index did not settle the lookup.
+        if (best?.match.score ?? 0) < 180, !shouldCancel() {
+            for url in recentFiles(shouldCancel: shouldCancel) where !indexedPaths.contains(url) {
+                guard !shouldCancel(), scan(try? Data(contentsOf: url, options: .mappedIfSafe)) else { break }
+            }
+        }
+        if shouldCancel() {
+            logger.info("Lyrics lookup cancelled before completion")
+            return .empty
         }
 
         logger.info(
@@ -125,64 +140,38 @@ final class AppleMusicCacheLyricsProvider: @unchecked Sendable {
 
     // MARK: - Cache index
 
-    private func candidates() -> [CacheCandidate] {
-        let indexed = indexedCandidates()
-        var candidates = indexed
-        var indexedPaths = Set(indexed.compactMap(\.fileURL))
-
-        // The database is a private implementation detail. Always append recent
-        // files as a fallback because an index can exist while containing stale
-        // paths after a Music or macOS update.
+    private func recentFiles(shouldCancel: () -> Bool) -> [URL] {
+        // The index can contain stale paths after a Music or macOS update.
         let keys: Set<URLResourceKey> = [.contentModificationDateKey, .isRegularFileKey]
-        guard let urls = try? fileManager.contentsOfDirectory(
+        guard let urls = fileManager.enumerator(
             at: cacheDirectory,
-            includingPropertiesForKeys: Array(keys),
-            options: [.skipsHiddenFiles]
+            includingPropertiesForKeys: [.contentModificationDateKey, .isRegularFileKey],
+            options: [.skipsHiddenFiles, .skipsSubdirectoryDescendants]
         ) else {
-            logger.warning(
-                "Cache data directory is unavailable; path=\(cacheDirectory.path); "
-                    + "indexedCandidates=\(indexed.count)"
-            )
-            return candidates
+            logger.warning("Cache data directory is unavailable; path=\(cacheDirectory.path)")
+            return []
         }
 
-        let recentFiles = urls
-            .filter { (try? $0.resourceValues(forKeys: keys).isRegularFile) == true }
-            .sorted {
-                let lhs = try? $0.resourceValues(forKeys: keys).contentModificationDate
-                let rhs = try? $1.resourceValues(forKeys: keys).contentModificationDate
-                return (lhs ?? .distantPast) > (rhs ?? .distantPast)
-            }
-            .prefix(maximumCandidates)
-        for url in recentFiles where indexedPaths.insert(url).inserted {
-            candidates.append(.file(url))
+        var files: [(url: URL, modifiedAt: Date)] = []
+        for case let url as URL in urls {
+            guard !shouldCancel() else { return [] }
+            guard let values = try? url.resourceValues(forKeys: keys), values.isRegularFile == true else { continue }
+            files.append((url, values.contentModificationDate ?? .distantPast))
         }
-        let inlineCount = indexed.filter { $0.isInline }.count
-        logger.info(
-            "Cache candidates collected; indexed=\(indexed.count); inline=\(inlineCount); "
-                + "directoryFallback=\(candidates.count - indexed.count)"
-        )
-        return candidates
+        files.sort { $0.modifiedAt > $1.modifiedAt }
+        return files.prefix(maximumCandidates).map(\.url)
     }
 
-    private func indexedCandidates() -> [CacheCandidate] {
+    private func visitIndexedRows(_ visit: (Bool, UnsafeRawBufferPointer) -> Bool) {
         guard fileManager.isReadableFile(atPath: databaseURL.path) else {
             logger.warning("Cache database is unavailable")
-            return []
+            return
         }
 
         do {
-            return try RustLyricsBackend.cacheRows(at: databaseURL, limit: UInt32(maximumCandidates)).compactMap { row in
-                if row.isFile {
-                    guard let name = String(data: row.payload, encoding: .utf8),
-                          let url = cacheFileURL(named: name) else { return nil }
-                    return .file(url)
-                }
-                return .inline(row.payload)
-            }
+            try RustLyricsBackend.visitCacheRows(at: databaseURL, limit: UInt32(maximumCandidates), visit: visit)
         } catch {
             logger.error("Cache database query failed: \(error.localizedDescription)")
-            return []
         }
     }
 
@@ -562,30 +551,6 @@ private enum LyricsLocaleMatcher {
 private struct LocalizedTTMLAlternative {
     let locale: String
     let ttml: String
-}
-
-private enum CacheCandidate {
-    case file(URL)
-    case inline(Data)
-
-    var fileURL: URL? {
-        guard case .file(let url) = self else { return nil }
-        return url
-    }
-
-    var isInline: Bool {
-        guard case .inline = self else { return false }
-        return true
-    }
-
-    func data() -> Data? {
-        switch self {
-        case .file(let url):
-            return try? Data(contentsOf: url, options: .mappedIfSafe)
-        case .inline(let data):
-            return data
-        }
-    }
 }
 
 private struct CatalogResponse: Decodable {

@@ -72,7 +72,7 @@ pub struct LineView {
 
 type LineCallback = extern "C" fn(*mut c_void, *const LineView);
 type BytesCallback = extern "C" fn(*mut c_void, Bytes);
-type CacheCallback = extern "C" fn(*mut c_void, bool, Bytes);
+type CacheCallback = extern "C" fn(*mut c_void, bool, Bytes) -> bool;
 
 // Callers provide valid pointers for the duration of each synchronous call.
 unsafe fn borrow_slice<'a, T>(data: *const T, length: usize) -> &'a [T] {
@@ -153,6 +153,7 @@ pub unsafe extern "C" fn aml_ttml_language(
 
 /// # Safety
 /// The path must be a valid NUL-terminated filesystem path. Views expire after each callback.
+/// Returning false from the row callback stops iteration successfully.
 #[no_mangle]
 pub unsafe extern "C" fn aml_query_cache(
     database_path: *const c_char,
@@ -174,7 +175,11 @@ pub unsafe extern "C" fn aml_query_cache(
     true
 }
 
-fn query_cache(path: &Path, limit: u32, mut emit: impl FnMut(bool, &[u8])) -> rusqlite::Result<()> {
+fn query_cache(
+    path: &Path,
+    limit: u32,
+    mut emit: impl FnMut(bool, &[u8]) -> bool,
+) -> rusqlite::Result<()> {
     let connection = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
     connection.busy_timeout(std::time::Duration::ZERO)?;
     let mut statement = connection.prepare(
@@ -190,8 +195,8 @@ fn query_cache(path: &Path, limit: u32, mut emit: impl FnMut(bool, &[u8])) -> ru
         let (Ok(storage), Ok(payload)) = (row.get::<_, i32>(0), row.get_ref(1)?.as_blob()) else {
             continue;
         };
-        if (storage == 0 || storage == 1) && !payload.is_empty() {
-            emit(storage == 1, payload);
+        if (storage == 0 || storage == 1) && !payload.is_empty() && !emit(storage == 1, payload) {
+            break;
         }
     }
     Ok(())

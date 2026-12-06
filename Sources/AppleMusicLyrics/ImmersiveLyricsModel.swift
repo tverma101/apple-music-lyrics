@@ -363,7 +363,7 @@ final class ImmersiveLyricsModel: ObservableObject {
         guard force || artworkTrackKey != key else { return }
         artworkTrackKey = key
         extrasService.fetchArtwork(fallbackURL: document.artworkURL) { [weak self] image in
-            guard let self, self.track?.identityKey == key else { return }
+            guard let self, self.isActive, self.track?.identityKey == key else { return }
             self.artwork = image
             if let image {
                 let palette = ArtworkPalette.make(from: image)

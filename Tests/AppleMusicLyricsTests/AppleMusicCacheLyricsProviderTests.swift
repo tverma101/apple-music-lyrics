@@ -210,6 +210,41 @@ final class AppleMusicCacheLyricsProviderTests: XCTestCase {
         XCTAssertEqual(document.wordTiming, .exact)
     }
 
+    func testIndexedVisitorCanStopAfterTheNewestRow() throws {
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent(UUID().uuidString, isDirectory: true)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let databaseURL = root.appendingPathComponent("Cache.db")
+        try runSQLite(
+            databaseURL,
+            sql: """
+            CREATE TABLE cfurl_cache_response(entry_ID INTEGER PRIMARY KEY, request_key TEXT, time_stamp TEXT);
+            CREATE TABLE cfurl_cache_receiver_data(entry_ID INTEGER PRIMARY KEY, isDataOnFS INTEGER, receiver_data BLOB);
+            INSERT INTO cfurl_cache_response VALUES
+              (1, 'https://example.test/syllable-lyrics/old', '2026-01-01'),
+              (2, 'https://example.test/syllable-lyrics/new', '2026-01-02');
+            INSERT INTO cfurl_cache_receiver_data VALUES(1, 0, X'6F6C64'), (2, 0, X'6E6577');
+            """
+        )
+
+        var visited: [String] = []
+        try RustLyricsBackend.visitCacheRows(at: databaseURL, limit: 160) { isFile, payload in
+            XCTAssertFalse(isFile)
+            visited.append(String(decoding: payload, as: UTF8.self))
+            return false
+        }
+        XCTAssertEqual(visited, ["new"])
+
+        visited.removeAll()
+        try RustLyricsBackend.visitCacheRows(at: databaseURL, limit: 160) { _, payload in
+            visited.append(String(decoding: payload, as: UTF8.self))
+            return true
+        }
+        XCTAssertEqual(visited, ["new", "old"])
+    }
+
     func testFallsBackToDirectoryWhenIndexedFileIsMissing() throws {
         let root = FileManager.default.temporaryDirectory
             .appendingPathComponent(UUID().uuidString, isDirectory: true)

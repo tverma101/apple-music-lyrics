@@ -139,7 +139,13 @@ final class AppUIState: ObservableObject {
 
     private var loadedArtworkURL: URL?
     private var artworkTask: URLSessionDataTask?
-    private var artworkCache: [URL: NSImage] = [:]
+    private var artworkGeneration = 0
+    private let artworkCache: NSCache<NSURL, NSImage> = {
+        let cache = NSCache<NSURL, NSImage>()
+        cache.countLimit = 4
+        cache.totalCostLimit = 4 * 1024 * 1024
+        return cache
+    }()
 
     deinit {
         artworkTask?.cancel()
@@ -176,6 +182,8 @@ final class AppUIState: ObservableObject {
     func updateArtwork(url: URL?) {
         guard loadedArtworkURL != url else { return }
         loadedArtworkURL = url
+        artworkGeneration &+= 1
+        let generation = artworkGeneration
         artworkTask?.cancel()
         artworkTask = nil
 
@@ -183,7 +191,7 @@ final class AppUIState: ObservableObject {
             artworkImage = nil
             return
         }
-        if let cached = artworkCache[url] {
+        if let cached = artworkCache.object(forKey: url as NSURL) {
             artworkImage = cached
             return
         }
@@ -191,13 +199,13 @@ final class AppUIState: ObservableObject {
         request.cachePolicy = .returnCacheDataElseLoad
         request.timeoutInterval = 10
         artworkTask = URLSession.shared.dataTask(with: request) { [weak self] data, _, _ in
-            guard let data, let image = NSImage(data: data) else { return }
+            // The menu and floating panel draw small covers or blur them as a backdrop.
+            guard let data, let image = MusicExtrasService.decodeArtwork(data, maximumPixels: 512),
+                  let bitmap = image.cgImage(forProposedRect: nil, context: nil, hints: nil) else { return }
+            let cost = bitmap.bytesPerRow * bitmap.height
             DispatchQueue.main.async {
-                guard let self, self.loadedArtworkURL == url else { return }
-                if self.artworkCache.count > 24 {
-                    self.artworkCache.removeAll()
-                }
-                self.artworkCache[url] = image
+                guard let self, self.artworkGeneration == generation else { return }
+                self.artworkCache.setObject(image, forKey: url as NSURL, cost: cost)
                 self.artworkImage = image
             }
         }
