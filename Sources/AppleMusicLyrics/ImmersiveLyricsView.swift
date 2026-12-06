@@ -14,11 +14,14 @@ struct ImmersiveLyricsRootView: View {
                 ImmersiveBackground(palette: model.palette)
                 content(size: size)
                 if model.chromeVisible {
-                    chrome(size: size)
+                    chrome
                         .transition(.opacity)
                 }
             }
             .frame(width: size.width, height: size.height)
+            .overlay(alignment: .topTrailing) {
+                volumeControls.padding([.top, .trailing], 10)
+            }
         }
         .ignoresSafeArea()
         .environment(\.colorScheme, .dark)
@@ -88,36 +91,34 @@ struct ImmersiveLyricsRootView: View {
 
     // MARK: Window chrome
 
-    private func chrome(size: CGSize) -> some View {
+    private var volumeControls: some View {
+        GlassCapsule {
+            HStack(spacing: 8) {
+                AirPlayMenuButton(model: model)
+                VolumeSlider(value: model.extras.volume, onCommit: model.setVolume)
+                    .frame(width: 160)
+                ChromeIconButton(
+                    systemName: model.extras.isMuted ? "speaker.slash.fill"
+                        : model.extras.volume < 1 ? "speaker.fill" : "speaker.wave.2.fill",
+                    help: model.extras.isMuted ? "Unmute Music" : "Mute Music",
+                    allowsKeyboardFocus: true,
+                    action: model.toggleMute
+                )
+            }
+            .padding(.horizontal, 10)
+        }
+    }
+
+    private var chrome: some View {
         ZStack {
-            // Top left: window controls plus Music-style output and volume.
             GlassCapsule {
-                HStack(spacing: 7) {
-                    HStack(spacing: 2) {
-                        ChromeIconButton(systemName: "xmark", help: "Close") { model.onClose?() }
-                        ChromeIconButton(systemName: "pip", help: "Show compact lyrics") {
-                            model.onShowCompactLyrics?()
-                        }
+                HStack(spacing: 2) {
+                    ChromeIconButton(systemName: "xmark", help: "Close") { model.onClose?() }
+                    ChromeIconButton(systemName: "pip", help: "Show compact lyrics") {
+                        model.onShowCompactLyrics?()
                     }
-                    Rectangle()
-                        .fill(Color.white.opacity(0.18))
-                        .frame(width: 1, height: 16)
-                    AirPlayMenuButton(model: model)
-                    VolumeSlider(
-                        value: Binding(
-                            get: { model.extras.volume },
-                            set: { model.previewVolume($0) }
-                        ),
-                        onCommit: { model.setVolume($0) },
-                        onDraggingChanged: { model.isAdjustingVolume = $0 }
-                    )
-                    .frame(width: 112)
-                    Image(systemName: model.extras.volume < 1 ? "speaker.slash.fill" : "speaker.wave.2.fill")
-                        .font(.system(size: 12, weight: .semibold))
-                        .foregroundStyle(Color.white.opacity(0.85))
-                        .frame(width: 18)
                 }
-                .padding(.horizontal, 8)
+                .padding(.horizontal, 4)
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
             .padding(.leading, 6)
@@ -405,6 +406,7 @@ private struct CircleGlyphButton: View {
 private struct ChromeIconButton: View {
     let systemName: String
     let help: String
+    var allowsKeyboardFocus = false
     let action: () -> Void
     @State private var hovering = false
 
@@ -417,9 +419,10 @@ private struct ChromeIconButton: View {
                 .contentShape(Rectangle())
         }
         .buttonStyle(PressableStyle())
-        .noFocusRing()
+        .focusable(allowsKeyboardFocus)
         .onHover { hovering = $0 }
         .help(help)
+        .accessibilityLabel(help)
     }
 }
 
@@ -502,11 +505,9 @@ private extension View {
 }
 
 private struct VolumeSlider: View {
-    @Binding var value: Double
+    let value: Double
     let onCommit: (Double) -> Void
-    let onDraggingChanged: (Bool) -> Void
-    @State private var dragging = false
-    @State private var dragValue: Double?
+    @GestureState private var dragValue: Double? = nil
 
     var body: some View {
         GeometryReader { proxy in
@@ -522,29 +523,28 @@ private struct VolumeSlider: View {
                     .frame(width: knobWidth, height: 16)
                     .shadow(color: .black.opacity(0.25), radius: 2, y: 1)
                     .offset(x: (proxy.size.width - knobWidth) * fraction)
-                    .scaleEffect(dragging ? 1.1 : 1)
+                    .scaleEffect(dragValue != nil ? 1.1 : 1)
             }
             .frame(maxHeight: .infinity)
             .contentShape(Rectangle())
             .gesture(
                 DragGesture(minimumDistance: 0)
-                    .onChanged { drag in
-                        if !dragging { onDraggingChanged(true) }
-                        dragging = true
-                        dragValue = Self.value(at: drag.location.x, width: proxy.size.width, knobWidth: knobWidth)
+                    .updating($dragValue) { drag, value, _ in
+                        value = Self.value(at: drag.location.x, width: proxy.size.width, knobWidth: knobWidth)
                     }
                     .onEnded { drag in
-                        let finalValue = Self.value(at: drag.location.x, width: proxy.size.width, knobWidth: knobWidth)
-                        dragging = false
-                        dragValue = nil
-                        onDraggingChanged(false)
-                        onCommit(finalValue)
+                        onCommit(Self.value(at: drag.location.x, width: proxy.size.width, knobWidth: knobWidth))
                     }
             )
         }
         // Taller than it looks so it is easy to grab.
         .frame(height: 30)
-        .animation(.spring(response: 0.25, dampingFraction: 0.8), value: dragging)
+        .animation(.spring(response: 0.25, dampingFraction: 0.8), value: dragValue != nil)
+        .accessibilityRepresentation {
+            Slider(value: Binding(get: { value }, set: onCommit), in: 0...100, step: 1) {
+                Text("Music Volume")
+            }
+        }
     }
 
     private static func value(at location: CGFloat, width: CGFloat, knobWidth: CGFloat) -> Double {

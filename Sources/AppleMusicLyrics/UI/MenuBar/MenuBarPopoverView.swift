@@ -15,15 +15,15 @@ struct MenuBarPopoverView: View {
     }
 
     var body: some View {
-        VStack(spacing: 12) {
+        VStack(spacing: 14) {
             playerCard
-            quickControlsGrid
-            supplementaryStrip
-            Divider().opacity(0.6)
+            lyricsActions
+            floatingOptions
+            Divider()
             footerActionBar
         }
-        .padding(14)
-        .frame(width: 326)
+        .padding(16)
+        .frame(width: 368)
         .background(.regularMaterial)
         .id(state.appLanguage)
     }
@@ -177,55 +177,69 @@ struct MenuBarPopoverView: View {
         }
     }
 
-    // MARK: - Control Center Quick Tiles
+    // MARK: - Lyrics controls
 
-    private var quickControlsGrid: some View {
-        LazyVGrid(columns: [GridItem(.flexible(), spacing: 8), GridItem(.flexible(), spacing: 8)], spacing: 8) {
-            ControlTileButton(
-                title: L("浮动歌词", "Floating Lyrics"),
-                subtitle: state.floatingVisible ? L("已开启", "Visible") : L("已隐藏", "Hidden"),
+    private var lyricsActions: some View {
+        HStack(spacing: 10) {
+            PanelActionButton(symbol: "arrow.up.left.and.arrow.down.right", title: L("全屏歌词", "Full-Screen Lyrics")) {
+                onDismiss()
+                state.onToggleImmersive?()
+            }
+
+            PanelActionButton(
                 symbol: state.floatingVisible ? "captions.bubble.fill" : "captions.bubble",
+                title: L("浮动歌词", "Floating Lyrics"),
                 isActive: state.floatingVisible
             ) {
                 state.onToggleFloating?()
             }
-
-            ControlTileButton(
-                title: L("锁定位置", "Lock Position"),
-                subtitle: state.floatingLocked ? L("已锁定", "Locked") : L("可拖动", "Unlocked"),
-                symbol: state.floatingLocked ? "lock.fill" : "lock.open",
-                isActive: state.floatingLocked
-            ) {
-                state.onToggleFloatingLock?()
-            }
-
-            ControlTileButton(
-                title: L("鼠标穿透", "Click-Through"),
-                subtitle: state.floatingClickThrough ? L("已开启", "On") : L("已关闭", "Off"),
-                symbol: state.floatingClickThrough ? "cursorarrow.slash" : "cursorarrow.rays",
-                isActive: state.floatingClickThrough
-            ) {
-                state.onToggleFloatingClickThrough?()
-            }
-
-            ControlTileButton(
-                title: state.floatingMode == .immersive ? L("沉浸模式", "Immersive") : L("桌面模式", "Desktop"),
-                subtitle: L("点击切换", "Tap to switch"),
-                symbol: state.floatingMode == .immersive ? "rectangle.expand.vertical" : "rectangle.compress.vertical",
-                isActive: state.floatingMode == .immersive
-            ) {
-                let next: FloatingLyricsMode = state.floatingMode == .immersive ? .desktop : .immersive
-                state.setFloatingMode(next)
-            }
         }
     }
 
-    // MARK: - Translation / Pronunciation Pills
+    private var floatingOptions: some View {
+        VStack(alignment: .leading, spacing: 9) {
+            HStack {
+                Text(L("浮动窗口", "Floating Window"))
+                    .font(.system(size: 11, weight: .semibold))
+                    .foregroundStyle(.secondary)
+                Spacer()
+                Picker(L("窗口模式", "Window Mode"), selection: Binding(
+                    get: { state.floatingMode },
+                    set: state.setFloatingMode
+                )) {
+                    Text(L("沉浸模式", "Immersive")).tag(FloatingLyricsMode.immersive)
+                    Text(L("桌面模式", "Desktop")).tag(FloatingLyricsMode.desktop)
+                }
+                .labelsHidden()
+                .pickerStyle(.menu)
+                .controlSize(.small)
+                .fixedSize()
+            }
+
+            HStack(spacing: 8) {
+                TogglePill(
+                    title: L("锁定位置", "Lock Position"),
+                    symbol: state.floatingLocked ? "lock.fill" : "lock.open",
+                    isActive: state.floatingLocked
+                ) {
+                    state.onToggleFloatingLock?()
+                }
+                TogglePill(
+                    title: L("鼠标穿透", "Click-Through"),
+                    symbol: state.floatingClickThrough ? "cursorarrow.slash" : "cursorarrow.rays",
+                    isActive: state.floatingClickThrough
+                ) {
+                    state.onToggleFloatingClickThrough?()
+                }
+            }
+            supplementaryStrip
+        }
+    }
 
     private var supplementaryStrip: some View {
         HStack(spacing: 8) {
             TogglePill(
-                title: L("翻译", "Translate"),
+                title: L("翻译", "Translation"),
                 symbol: "character.bubble",
                 isActive: state.floatingShowTranslation && state.hasAvailableTranslation,
                 isEnabled: state.hasAvailableTranslation
@@ -235,7 +249,7 @@ struct MenuBarPopoverView: View {
             .help(state.hasAvailableTranslation ? L("切换显示翻译", "Toggle translation") : L("当前歌曲无翻译", "No translation available"))
 
             TogglePill(
-                title: L("发音", "Pronounce"),
+                title: L("发音", "Pronunciation"),
                 symbol: "textformat.abc",
                 isActive: state.floatingShowTransliteration && state.hasAvailableTransliteration,
                 isEnabled: state.hasAvailableTransliteration
@@ -259,7 +273,7 @@ struct MenuBarPopoverView: View {
 
     private var footerActionBar: some View {
         HStack(spacing: 8) {
-            FooterIconButton(symbol: "arrow.clockwise", label: L("刷新", "Refresh")) {
+            FooterActionButton(symbol: "arrow.clockwise", label: L("刷新", "Refresh")) {
                 state.onRefreshLyrics?()
             }
 
@@ -297,11 +311,7 @@ struct MenuBarPopoverView: View {
 
             Spacer()
 
-            FooterIconButton(symbol: "arrow.up.left.and.arrow.down.right", label: L("全屏歌词", "Full-Screen Lyrics")) {
-                onDismiss()
-                state.onToggleImmersive?()
-            }
-            FooterIconButton(symbol: "gearshape", label: L("设置", "Settings")) {
+            FooterActionButton(symbol: "gearshape", label: L("设置", "Settings")) {
                 onDismiss()
                 state.onOpenSettings?()
             }
@@ -321,6 +331,7 @@ struct MenuBarPopoverView: View {
             }
             .buttonStyle(.plain)
             .help(L("退出 Apple Music Lyrics", "Quit Apple Music Lyrics"))
+            .accessibilityLabel(L("退出 Apple Music Lyrics", "Quit Apple Music Lyrics"))
         }
     }
 
@@ -359,52 +370,32 @@ struct MenuBarPopoverView: View {
     }
 }
 
-private struct ControlTileButton: View {
-    let title: String
-    let subtitle: String
+private struct PanelActionButton: View {
     let symbol: String
-    let isActive: Bool
+    let title: String
+    var isActive = false
     let action: () -> Void
 
     var body: some View {
         Button(action: action) {
-            HStack(spacing: 10) {
-                ZStack {
-                    Circle()
-                        .fill(isActive ? Color.accentColor : Color.primary.opacity(0.10))
-                        .frame(width: 28, height: 28)
-                    Image(systemName: symbol)
-                        .font(.system(size: 12.5, weight: .semibold))
-                        .foregroundStyle(isActive ? .white : .primary)
-                }
-
-                VStack(alignment: .leading, spacing: 1) {
-                    Text(title)
-                        .font(.system(size: 12, weight: .semibold))
-                        .foregroundStyle(.primary)
-                        .lineLimit(1)
-                    Text(subtitle)
-                        .font(.system(size: 10))
-                        .foregroundStyle(.secondary)
-                        .lineLimit(1)
-                }
-                Spacer(minLength: 0)
-            }
-            .padding(.horizontal, 10)
-            .padding(.vertical, 9)
-            .background(
-                RoundedRectangle(cornerRadius: 10, style: .continuous)
-                    .fill(isActive ? Color.accentColor.opacity(0.13) : Color.primary.opacity(0.05))
-            )
-            .overlay(
-                RoundedRectangle(cornerRadius: 10, style: .continuous)
-                    .strokeBorder(
-                        isActive ? Color.accentColor.opacity(0.32) : Color.primary.opacity(0.07),
-                        lineWidth: 1
-                    )
-            )
+            Label(title, systemImage: symbol)
+                .font(.system(size: 12, weight: .semibold))
+                .foregroundStyle(isActive ? Color.accentColor : .primary)
+                .frame(maxWidth: .infinity, minHeight: 36)
+                .background(
+                    RoundedRectangle(cornerRadius: 10, style: .continuous)
+                        .fill(isActive ? Color.accentColor.opacity(0.13) : Color.primary.opacity(0.05))
+                )
+                .overlay(
+                    RoundedRectangle(cornerRadius: 10, style: .continuous)
+                        .strokeBorder(
+                            isActive ? Color.accentColor.opacity(0.32) : Color.primary.opacity(0.07),
+                            lineWidth: 1
+                        )
+                )
         }
         .buttonStyle(.plain)
+        .accessibilityAddTraits(isActive ? .isSelected : [])
     }
 }
 
@@ -434,10 +425,11 @@ private struct TogglePill: View {
         }
         .buttonStyle(.plain)
         .disabled(!isEnabled)
+        .accessibilityAddTraits(isActive ? .isSelected : [])
     }
 }
 
-private struct FooterIconButton: View {
+private struct FooterActionButton: View {
     let symbol: String
     let label: String
     let action: () -> Void

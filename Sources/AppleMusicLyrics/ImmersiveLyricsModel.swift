@@ -121,7 +121,6 @@ final class ImmersiveLyricsModel: ObservableObject {
     @Published private(set) var manualScrollOffset: CGFloat = 0
     @Published private(set) var isUserScrolling = false
     var isScrubbing = false
-    var isAdjustingVolume = false
     @Published var isAirPlayPickerOpen = false {
         didSet {
             if isAirPlayPickerOpen {
@@ -433,18 +432,16 @@ final class ImmersiveLyricsModel: ObservableObject {
         extrasService.setRepeat(extras.repeatMode)
     }
 
-    /// Dragging the volume control updates only the local control. Music is
-    /// written once on commit; otherwise every pointer movement becomes an
-    /// AppleScript transaction.
-    func previewVolume(_ volume: Double) {
-        holdExtras()
-        extras.volume = volume
-    }
-
     func setVolume(_ volume: Double) {
         holdExtras()
         extras.volume = volume
         extrasService.setVolume(volume)
+    }
+
+    func toggleMute() {
+        holdExtras()
+        extras.isMuted.toggle()
+        extrasService.setMuted(extras.isMuted)
     }
 
     func toggleFavorite() {
@@ -604,7 +601,7 @@ final class ImmersiveLyricsModel: ObservableObject {
             MainActor.assumeIsolated {
                 guard let self else { return }
                 self.chromeHideWork = nil
-                guard self.isActive, !self.isScrubbing, !self.isAdjustingVolume, !self.isAirPlayPickerOpen else { return }
+                guard self.isActive, !self.isScrubbing, !self.isAirPlayPickerOpen else { return }
                 let remaining = self.chromeHideDeadline - CACurrentMediaTime()
                 if remaining > 0 {
                     self.scheduleChromeHide(after: remaining)

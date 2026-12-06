@@ -29,6 +29,7 @@ struct MusicExtras: Equatable, Sendable {
     var shuffle = false
     var repeatMode: MusicRepeatMode = .off
     var volume: Double = 50
+    var isMuted = false
     var favorited = false
 }
 
@@ -60,6 +61,7 @@ final class MusicExtrasService: @unchecked Sendable {
             set shuffleText to "false"
             set repeatText to "off"
             set volumeText to "50"
+            set muteText to "false"
             set favouriteText to "false"
             try
                 set shuffleText to (shuffle enabled as text)
@@ -69,6 +71,7 @@ final class MusicExtrasService: @unchecked Sendable {
             end try
             try
                 set volumeText to (sound volume as text)
+                set muteText to (mute as text)
             end try
             try
                 set favouriteText to (favorited of current track as text)
@@ -77,7 +80,7 @@ final class MusicExtrasService: @unchecked Sendable {
                     set favouriteText to (loved of current track as text)
                 end try
             end try
-            return shuffleText & delim & repeatText & delim & volumeText & delim & favouriteText
+            return shuffleText & delim & repeatText & delim & volumeText & delim & favouriteText & delim & muteText
         end tell
         """)
 
@@ -239,11 +242,12 @@ final class MusicExtrasService: @unchecked Sendable {
             }
             let fields = raw.components(separatedBy: delimiter)
             var extras = MusicExtras()
-            if fields.count >= 4 {
+            if fields.count >= 5 {
                 extras.shuffle = fields[0].lowercased() == "true"
                 extras.repeatMode = MusicRepeatMode(appleScriptValue: fields[1])
                 extras.volume = Double(fields[2].replacingOccurrences(of: ",", with: ".")) ?? 50
                 extras.favorited = fields[3].lowercased() == "true"
+                extras.isMuted = fields[4].lowercased() == "true"
             }
             DispatchQueue.main.async { completion(extras) }
         }
@@ -296,6 +300,10 @@ final class MusicExtrasService: @unchecked Sendable {
 
     func setRepeat(_ mode: MusicRepeatMode) {
         run("tell application \"Music\" to set song repeat to \(mode.rawValue)")
+    }
+
+    func setMuted(_ muted: Bool) {
+        run("tell application \"Music\" to set mute to \(muted ? "true" : "false")")
     }
 
     private let volumeStateLock = NSLock()
