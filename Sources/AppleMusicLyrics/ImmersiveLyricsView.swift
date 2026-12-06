@@ -14,13 +14,21 @@ struct ImmersiveLyricsRootView: View {
                 ImmersiveBackground(palette: model.palette)
                 content(size: size)
                 if model.chromeVisible {
-                    chrome
+                    bottomControls
                         .transition(.opacity)
+                        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottomTrailing)
+                        .padding([.trailing, .bottom], 10)
                 }
             }
             .frame(width: size.width, height: size.height)
-            .overlay(alignment: .topTrailing) {
-                volumeControls.padding([.top, .trailing], 10)
+            .overlay(alignment: .topLeading) {
+                HStack(spacing: 8) {
+                    volumeControls
+                    if model.chromeVisible {
+                        windowControls.transition(.opacity)
+                    }
+                }
+                .padding([.top, .leading], 10)
             }
         }
         .ignoresSafeArea()
@@ -109,60 +117,53 @@ struct ImmersiveLyricsRootView: View {
         }
     }
 
-    private var chrome: some View {
-        ZStack {
+    private var windowControls: some View {
+        GlassCapsule {
+            HStack(spacing: 2) {
+                ChromeIconButton(systemName: "xmark", help: "Close") { model.onClose?() }
+                ChromeIconButton(systemName: "pip", help: "Show compact lyrics") {
+                    model.onShowCompactLyrics?()
+                }
+            }
+            .padding(.horizontal, 4)
+        }
+    }
+
+    private var bottomControls: some View {
+        HStack(spacing: 8) {
+            if let name = model.downloadableLanguageName {
+                GlassCircleToggle(
+                    systemName: "arrow.down.circle",
+                    isOn: false,
+                    help: "Download \(name) to translate the remaining lines"
+                ) {
+                    model.requestTranslationDownload()
+                }
+            }
+            if model.items.contains(where: { $0.line?.translation != nil }) {
+                GlassCircleToggle(
+                    systemName: "translate",
+                    isOn: model.showTranslation,
+                    help: model.showTranslation ? "Hide Translation" : "Show Translation"
+                ) {
+                    withAnimation(.spring(response: 0.5, dampingFraction: 0.85)) {
+                        model.showTranslation.toggle()
+                    }
+                }
+            }
             GlassCapsule {
-                HStack(spacing: 2) {
-                    ChromeIconButton(systemName: "xmark", help: "Close") { model.onClose?() }
-                    ChromeIconButton(systemName: "pip", help: "Show compact lyrics") {
-                        model.onShowCompactLyrics?()
+                HStack(spacing: 4) {
+                    ToggleChip(systemName: "quote.bubble.fill", isOn: model.showLyrics, help: "Lyrics") {
+                        withAnimation(.spring(response: 0.6, dampingFraction: 0.86)) {
+                            model.showLyrics.toggle()
+                        }
+                    }
+                    ToggleChip(systemName: "list.bullet", isOn: false, help: "Open Music") {
+                        model.openMusic()
                     }
                 }
                 .padding(.horizontal, 4)
             }
-            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
-            .padding(.leading, 6)
-            .padding(.top, 6)
-
-            // Bottom right: translation, lyrics and Up Next.
-            HStack(spacing: 8) {
-                if let name = model.downloadableLanguageName {
-                    GlassCircleToggle(
-                        systemName: "arrow.down.circle",
-                        isOn: false,
-                        help: "Download \(name) to translate the remaining lines"
-                    ) {
-                        model.requestTranslationDownload()
-                    }
-                }
-                if model.items.contains(where: { $0.line?.translation != nil }) {
-                    GlassCircleToggle(
-                        systemName: "translate",
-                        isOn: model.showTranslation,
-                        help: model.showTranslation ? "Hide Translation" : "Show Translation"
-                    ) {
-                        withAnimation(.spring(response: 0.5, dampingFraction: 0.85)) {
-                            model.showTranslation.toggle()
-                        }
-                    }
-                }
-                GlassCapsule {
-                    HStack(spacing: 4) {
-                        ToggleChip(systemName: "quote.bubble.fill", isOn: model.showLyrics, help: "Lyrics") {
-                            withAnimation(.spring(response: 0.6, dampingFraction: 0.86)) {
-                                model.showLyrics.toggle()
-                            }
-                        }
-                        ToggleChip(systemName: "list.bullet", isOn: false, help: "Open Music") {
-                            model.openMusic()
-                        }
-                    }
-                    .padding(.horizontal, 4)
-                }
-            }
-            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottomTrailing)
-            .padding(.trailing, 10)
-            .padding(.bottom, 10)
         }
     }
 }
