@@ -23,10 +23,11 @@ final class LyricsServicePriorityTests: XCTestCase {
     }
 
     private func makeService(
+        cacheDirectory: URL? = nil,
         responder: @escaping @Sendable (URLRequest) -> (Data, Int)
     ) -> LyricsService {
         LyricsService(
-            provider: AppleMusicCacheLyricsProvider(cacheDirectory: root.appendingPathComponent("no-cache")),
+            provider: AppleMusicCacheLyricsProvider(cacheDirectory: cacheDirectory ?? root.appendingPathComponent("no-cache")),
             lrclib: LRCLibLyricsProvider(fetch: { request in responder(request) }),
             userStore: UserLyricsStore(baseDirectory: root.appendingPathComponent("support"))
         )
@@ -70,6 +71,133 @@ final class LyricsServicePriorityTests: XCTestCase {
         let document = await service.lyrics(for: track, allowLRCLIB: true)
         XCTAssertEqual(document.source, "User file")
         XCTAssertEqual(document.lines.map(\.text), ["Mine"])
+        XCTAssertEqual(recorder.count, 0)
+    }
+
+    private func makeLocalTrack() throws -> (TrackInfo, URL) {
+        let media = root.appendingPathComponent("media-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: media, withIntermediateDirectories: true)
+        let audio = media.appendingPathComponent("song.mp3")
+        try Data().write(to: audio)
+        let localTrack = TrackInfo(
+            title: track.title,
+            artist: track.artist,
+            album: track.album,
+            duration: track.duration,
+            position: track.position,
+            state: track.state,
+            localAudioURL: audio
+        )
+        return (localTrack, media)
+    }
+
+    func testAdjacentLRCNextToLocalAudioWorksWithoutNetwork() async throws {
+        let (localTrack, media) = try makeLocalTrack()
+        try "[00:01.00]Local line\n[00:02.00]Second".write(
+            to: media.appendingPathComponent("song.lrc"),
+            atomically: true,
+            encoding: .utf8
+        )
+        let recorder = CallCounter()
+        let service = makeService { request in
+            recorder.increment()
+            return self.lrclibResponder(request)
+        }
+        let document = await service.lyrics(for: localTrack)
+        XCTAssertEqual(document.source, "User file")
+        XCTAssertEqual(document.lines.map(\.text), ["Local line", "Second"])
+        XCTAssertTrue(document.isSynced)
+        XCTAssertEqual(recorder.count, 0)
+    }
+
+    func testApplicationSupportLRCOverridesAdjacentFile() async throws {
+        let (localTrack, media) = try makeLocalTrack()
+        try "[00:01.00]Sidecar line".write(
+            to: media.appendingPathComponent("song.lrc"),
+            atomically: true,
+            encoding: .utf8
+        )
+        let lyrics = root.appendingPathComponent("support/Lyrics", isDirectory: true)
+        try FileManager.default.createDirectory(at: lyrics, withIntermediateDirectories: true)
+        try "[00:01.00]Support line".write(
+            to: lyrics.appendingPathComponent("Artist - Song.lrc"),
+            atomically: true,
+            encoding: .utf8
+        )
+        let document = await makeService(responder: { _ in (Data(), 404) }).lyrics(for: localTrack)
+        XCTAssertEqual(document.source, "User file")
+        XCTAssertEqual(document.lines.map(\.text), ["Support line"])
+    }
+
+    func testMalformedOverrideFallsThroughToSidecar() async throws {
+        let (localTrack, media) = try makeLocalTrack()
+        try "[00:01.00]Sidecar line".write(
+            to: media.appendingPathComponent("song.lrc"),
+            atomically: true,
+            encoding: .utf8
+        )
+        let lyrics = root.appendingPathComponent("support/Lyrics", isDirectory: true)
+        try FileManager.default.createDirectory(at: lyrics, withIntermediateDirectories: true)
+        try "words but no timestamps".write(
+            to: lyrics.appendingPathComponent("Artist - Song.lrc"),
+            atomically: true,
+            encoding: .utf8
+        )
+        let document = await makeService(responder: { _ in (Data(), 404) }).lyrics(for: localTrack)
+        XCTAssertEqual(document.source, "User file")
+        XCTAssertEqual(document.lines.map(\.text), ["Sidecar line"])
+    }
+
+    func testAppleAnnotationsCombineWithLocalTiming() async throws {
+        let (localTrack, media) = try makeLocalTrack()
+        try "[00:01.00]Bonjour".write(
+            to: media.appendingPathComponent("song.lrc"),
+            atomically: true,
+            encoding: .utf8
+        )
+
+        let cacheRoot = root.appendingPathComponent("apple-cache", isDirectory: true)
+        let dataDirectory = cacheRoot.appendingPathComponent("fsCachedData", isDirectory: true)
+        try FileManager.default.createDirectory(at: dataDirectory, withIntermediateDirectories: true)
+        let ttml = """
+        <tt xmlns="http://www.w3.org/ns/ttml"
+            xmlns:itunes="http://music.apple.com/lyric-ttml-internal">
+          <head><metadata>
+            <translations><translation xml:lang="en"><text for="L1">Hello</text></translation></translations>
+          </metadata></head>
+          <body><div><p begin="1.05s" end="2s" itunes:key="L1">Bonjour</p></div></body>
+        </tt>
+        """
+        let response: [String: Any] = [
+            "data": [[
+                "attributes": [
+                    "name": "Song",
+                    "artistName": "Artist",
+                    "albumName": "Album",
+                    "durationInMillis": 100_000
+                ],
+                "relationships": [
+                    "syllable-lyrics": [
+                        "data": [["attributes": ["ttmlLocalizations": ttml]]]
+                    ]
+                ]
+            ]]
+        ]
+        try JSONSerialization.data(withJSONObject: response)
+            .write(to: dataDirectory.appendingPathComponent(UUID().uuidString))
+
+        let recorder = CallCounter()
+        let service = makeService(cacheDirectory: cacheRoot) { request in
+            recorder.increment()
+            return self.lrclibResponder(request)
+        }
+        let document = await service.lyrics(for: localTrack)
+
+        // Local timing is preserved; Apple's annotation fills the gap.
+        XCTAssertEqual(document.source, "User file")
+        XCTAssertEqual(document.lines.first?.time ?? 0, 1.0, accuracy: 0.0001)
+        XCTAssertEqual(document.lines.first?.text, "Bonjour")
+        XCTAssertEqual(document.lines.first?.translation, "Hello")
         XCTAssertEqual(recorder.count, 0)
     }
 

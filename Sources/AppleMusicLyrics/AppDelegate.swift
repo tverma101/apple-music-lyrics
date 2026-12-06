@@ -68,7 +68,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
         uiState.onMenuBarPresentationChanged = { [weak self] in
             guard let self else { return }
-            self.menuBar.apply(status: self.uiState.status)
+            let status = self.uiState.status
+            if case .showing(let track, let lyrics, let currentLine) = status,
+               let latestTrack = self.latestTrack, latestTrack.identityKey == track.identityKey {
+                self.menuBar.apply(status: .showing(track: latestTrack, lyrics: lyrics, currentLine: currentLine))
+            } else {
+                self.menuBar.apply(status: status)
+            }
         }
         uiState.onToggleFloating = { [weak self] in
             self?.floatingController().toggle()

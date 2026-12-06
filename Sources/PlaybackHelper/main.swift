@@ -12,6 +12,7 @@ private struct Response: Codable {
     let state: String?
     let sampledAt: TimeInterval?
     let error: String?
+    var localAudioPath: String? = nil
 }
 
 private let script = NSAppleScript(source: """
@@ -19,7 +20,13 @@ private let script = NSAppleScript(source: """
         set playbackState to player state
         if playbackState is stopped then return "STOPPED"
         set t to current track
-        return {name of t, artist of t, album of t, playbackState as text, duration of t, player position}
+        set localPath to ""
+        if class of t is file track then
+            try
+                set localPath to POSIX path of (location of t)
+            end try
+        end if
+        return {name of t, artist of t, album of t, playbackState as text, duration of t, player position, localPath}
     end tell
     """)
 private let encoder = JSONEncoder()
@@ -72,9 +79,11 @@ private func sample() -> Response {
             error: "Unexpected Music playback response."
         )
     }
+    let localPath = result.atIndex(7)?.stringValue
     return Response(
         kind: "track", title: title, artist: artist, album: album,
-        duration: duration, position: max(0, position), state: state, sampledAt: sampledAt, error: nil
+        duration: duration, position: max(0, position), state: state, sampledAt: sampledAt, error: nil,
+        localAudioPath: localPath.flatMap { $0.hasPrefix("/") ? $0 : nil }
     )
 }
 

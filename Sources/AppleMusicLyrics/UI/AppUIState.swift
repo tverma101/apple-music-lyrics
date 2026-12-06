@@ -104,6 +104,8 @@ final class AppUIState: ObservableObject {
     @Published var menuBarLyricsVisible: Bool = AppPreferences.menuBarLyricsVisible
     @Published var menuBarLyricsLanguage: MenuBarLyricsMode = AppPreferences.menuBarLyricsLanguage
     @Published var menuBarLyricsSweep: Bool = AppPreferences.menuBarLyricsSweep
+    @Published var menuBarWidth: MenuBarWidth = AppPreferences.menuBarWidth
+    @Published var menuBarShowWhilePaused: Bool = AppPreferences.menuBarShowWhilePaused
 
     @Published var exportIncludeTranslation: Bool = AppPreferences.exportIncludeTranslation
     @Published var exportIncludeTransliteration: Bool = AppPreferences.exportIncludeTransliteration
@@ -330,6 +332,18 @@ final class AppUIState: ObservableObject {
     func setMenuBarLyricsSweep(_ enabled: Bool) {
         menuBarLyricsSweep = enabled
         AppPreferences.menuBarLyricsSweep = enabled
+        onMenuBarPresentationChanged?()
+    }
+
+    func setMenuBarWidth(_ width: MenuBarWidth) {
+        menuBarWidth = width
+        AppPreferences.menuBarWidth = width
+        onMenuBarPresentationChanged?()
+    }
+
+    func setMenuBarShowWhilePaused(_ enabled: Bool) {
+        menuBarShowWhilePaused = enabled
+        AppPreferences.menuBarShowWhilePaused = enabled
         onMenuBarPresentationChanged?()
     }
 

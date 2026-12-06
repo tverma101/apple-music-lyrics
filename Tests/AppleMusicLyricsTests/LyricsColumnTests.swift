@@ -12,8 +12,8 @@ final class LyricsColumnTests: XCTestCase {
         )
     }
 
-    private func items() -> [LyricDisplayItem] {
-        (0..<12).map { index in
+    private func items(count: Int = 12) -> [LyricDisplayItem] {
+        (0..<count).map { index in
             LyricDisplayItem(
                 id: index,
                 kind: .line(LyricLine(time: Double(index) * 3, text: "Ligne numéro \(index)", translation: "Line \(index)")),
@@ -21,6 +21,26 @@ final class LyricsColumnTests: XCTestCase {
                 end: Double(index) * 3 + 3
             )
         }
+    }
+
+    func testPlaybackOnlyHostsNearbyRowsAndCanBrowseFarAway() {
+        let column = LyricsColumnView(model: ImmersiveLyricsModel())
+        column.frame = NSRect(x: 0, y: 0, width: 700, height: 800)
+        let items = items(count: 80)
+        column.update(state(items, active: 20), animated: false)
+        XCTAssertEqual(column.rows.filter { $0.content != nil }.count, 19)
+        XCTAssertNil(column.rows[60].content)
+
+        var browsing = state(items, active: 20)
+        browsing.isUserScrolling = true
+        browsing.manualScrollOffset = -2400
+        column.update(browsing, animated: false)
+        XCTAssertNotNil(column.rows[60].content)
+
+        column.update(state(items, active: 60), animated: false)
+        XCTAssertTrue(column.rows[60].content?.isActive == true)
+        XCTAssertNil(column.rows[20].content)
+        XCTAssertEqual(column.rows.filter { $0.content != nil }.count, 19)
     }
 
     /// Advancing a line moves rows up, and each row's spring starts from

@@ -55,6 +55,31 @@ enum MenuBarLyricsMode: String, CaseIterable {
     }
 }
 
+enum MenuBarWidth: String, CaseIterable {
+    case automatic
+    case narrow
+    case medium
+    case wide
+
+    var title: String {
+        switch self {
+        case .automatic: return L("自动", "Automatic")
+        case .narrow: return L("窄", "Narrow")
+        case .medium: return L("中", "Medium")
+        case .wide: return L("宽", "Wide")
+        }
+    }
+
+    var points: CGFloat? {
+        switch self {
+        case .automatic: return nil
+        case .narrow: return 120
+        case .medium: return 180
+        case .wide: return 260
+        }
+    }
+}
+
 enum FloatingLyricsMode: String, CaseIterable {
     case immersive
     case desktop
@@ -129,6 +154,8 @@ enum AppPreferences {
         static let menuBarMode = "menuBarLyrics.mode"
         static let menuBarSweep = "menuBarLyrics.sweep"
         static let menuBarVisible = "menuBarLyrics.visible"
+        static let menuBarWidth = "menuBarLyrics.width"
+        static let menuBarShowWhilePaused = "menuBarLyrics.showWhilePaused"
         static let menuBarActiveColor = "menuBarLyrics.activeColor"
         static let menuBarInactiveColor = "menuBarLyrics.inactiveColor"
         static let exportIncludeTranslation = "export.includeTranslation"
@@ -178,6 +205,16 @@ enum AppPreferences {
     static var menuBarLyricsSweep: Bool {
         get { defaultedBool(Key.menuBarSweep, default: false) }
         set { UserDefaults.standard.set(newValue, forKey: Key.menuBarSweep) }
+    }
+
+    static var menuBarWidth: MenuBarWidth {
+        get { enumValue(Key.menuBarWidth, default: .automatic) }
+        set { UserDefaults.standard.set(newValue.rawValue, forKey: Key.menuBarWidth) }
+    }
+
+    static var menuBarShowWhilePaused: Bool {
+        get { defaultedBool(Key.menuBarShowWhilePaused, default: true) }
+        set { UserDefaults.standard.set(newValue, forKey: Key.menuBarShowWhilePaused) }
     }
 
     static var lrclibEnabled: Bool {

@@ -7,7 +7,8 @@ import SwiftUI
 struct AirPlayMenuButton: View {
     @ObservedObject var model: ImmersiveLyricsModel
     @State private var devices: [MusicAirPlayDevice] = []
-    @State private var loading = false
+    @State private var openingMenu = false
+    @State private var errorMessage: String?
 
     var body: some View {
         let remoteOutput = devices.contains { $0.selected && !$0.isComputer }
@@ -25,26 +26,39 @@ struct AirPlayMenuButton: View {
         .accessibilityLabel("AirPlay")
         .accessibilityValue(remoteOutput ? "External output selected" : "")
         .task {
-            await refresh(maxAge: 10)
+            if let initial = try? await model.fetchAirPlayDevices(maxAge: 10),
+               !openingMenu, !Task.isCancelled {
+                devices = initial
+            }
+        }
+        .alert("AirPlay", isPresented: Binding(
+            get: { errorMessage != nil },
+            set: { if !$0 { errorMessage = nil } }
+        )) {
+            Button("OK", role: .cancel) { errorMessage = nil }
+        } message: {
+            Text(errorMessage ?? "")
         }
     }
 
     private func openMenu() {
+        guard !openingMenu else { return }
+        openingMenu = true
+        let position = NSEvent.mouseLocation
         Task { @MainActor in
-            await refresh(maxAge: 0)
-            AirPlayNativeMenuController.show(model: model, devices: devices)
-            await refresh(maxAge: 0)
-        }
-    }
-
-    private func refresh(maxAge: TimeInterval) async {
-        guard !loading else { return }
-        loading = true
-        defer { loading = false }
-        do {
-            devices = try await model.fetchAirPlayDevices(maxAge: maxAge)
-        } catch {
-            devices = []
+            defer { openingMenu = false }
+            do {
+                devices = try await model.fetchAirPlayDevices(maxAge: 0)
+                guard model.isActive else { return }
+                AirPlayNativeMenuController.show(model: model, devices: devices, at: position) { result in
+                    switch result {
+                    case .success(let updated): devices = updated
+                    case .failure(let error): errorMessage = error.localizedDescription
+                    }
+                }
+            } catch {
+                if model.isActive { errorMessage = error.localizedDescription }
+            }
         }
     }
 }
@@ -54,40 +68,36 @@ private final class AirPlayNativeMenuController: NSObject, NSMenuDelegate {
     private static var active: AirPlayNativeMenuController?
 
     private unowned let model: ImmersiveLyricsModel
-    private var devices: [MusicAirPlayDevice]
+    private let devices: [MusicAirPlayDevice]
+    private let onChange: (Result<[MusicAirPlayDevice], Error>) -> Void
 
-    init(model: ImmersiveLyricsModel, devices: [MusicAirPlayDevice]) {
+    init(
+        model: ImmersiveLyricsModel,
+        devices: [MusicAirPlayDevice],
+        onChange: @escaping (Result<[MusicAirPlayDevice], Error>) -> Void
+    ) {
         self.model = model
         self.devices = devices
+        self.onChange = onChange
     }
 
-    static func show(model: ImmersiveLyricsModel, devices: [MusicAirPlayDevice]) {
-        let controller = AirPlayNativeMenuController(model: model, devices: devices)
+    static func show(
+        model: ImmersiveLyricsModel,
+        devices: [MusicAirPlayDevice],
+        at position: NSPoint,
+        onChange: @escaping (Result<[MusicAirPlayDevice], Error>) -> Void
+    ) {
+        let controller = AirPlayNativeMenuController(model: model, devices: devices, onChange: onChange)
         active = controller
-        controller.show()
+        controller.show(at: position)
         active = nil
     }
 
-    private func show() {
+    private func show(at position: NSPoint) {
         let menu = makeMenu()
         model.isAirPlayPickerOpen = true
-        if let anchor = makeAnchor() {
-            menu.popUp(positioning: nil, at: .zero, in: anchor)
-            anchor.removeFromSuperview()
-        } else {
-            menu.popUp(positioning: nil, at: NSEvent.mouseLocation, in: nil)
-        }
-        model.isAirPlayPickerOpen = false
-    }
-
-    private func makeAnchor() -> NSView? {
-        guard let event = NSApp.currentEvent,
-              let window = event.window,
-              let content = window.contentView else { return nil }
-        let point = content.convert(event.locationInWindow, from: nil)
-        let anchor = NSView(frame: NSRect(x: point.x - 2, y: point.y - 3, width: 2, height: 2))
-        content.addSubview(anchor)
-        return anchor
+        menu.popUp(positioning: nil, at: position, in: nil)
+        if model.isAirPlayPickerOpen { model.isAirPlayPickerOpen = false }
     }
 
     func menuDidClose(_ menu: NSMenu) {
@@ -101,7 +111,7 @@ private final class AirPlayNativeMenuController: NSObject, NSMenuDelegate {
         menu.appearance = NSAppearance(named: .darkAqua)
 
         guard !devices.isEmpty else {
-            let item = NSMenuItem(title: "Music isn’t running", action: nil, keyEquivalent: "")
+            let item = NSMenuItem(title: "No audio outputs available", action: nil, keyEquivalent: "")
             item.isEnabled = false
             menu.addItem(item)
             return menu
@@ -122,14 +132,24 @@ private final class AirPlayNativeMenuController: NSObject, NSMenuDelegate {
     }
 
     private func toggle(_ device: MusicAirPlayDevice) {
-        Task.detached { [model] in
-            _ = try? await model.setAirPlayDeviceSelected(id: device.id, selected: !device.selected)
+        perform { [model] in
+            try await model.setAirPlayDeviceSelected(id: device.id, selected: !device.selected)
         }
     }
 
     private func setVolume(_ volume: Int, for device: MusicAirPlayDevice) {
-        Task.detached { [model] in
-            _ = try? await model.setAirPlayDeviceVolume(id: device.id, volume: volume)
+        perform { [model] in
+            try await model.setAirPlayDeviceVolume(id: device.id, volume: volume)
+        }
+    }
+
+    private func perform(_ operation: @escaping () async throws -> [MusicAirPlayDevice]) {
+        Task { [onChange] in
+            do {
+                onChange(.success(try await operation()))
+            } catch {
+                onChange(.failure(error))
+            }
         }
     }
 }

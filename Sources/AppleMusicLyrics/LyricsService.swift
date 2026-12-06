@@ -31,7 +31,14 @@ final class LyricsService: @unchecked Sendable {
 
         if let userDocument = userStore.userLyrics(for: track) {
             logger.info("Lyrics source: user file; track=\(track.displayName)")
-            document = userDocument
+            if userDocument.isSynced,
+               userDocument.lines.contains(where: { $0.translation == nil || $0.transliteration == nil }),
+               !Task.isCancelled {
+                let appleDocument = provider.lyrics(for: track) { Task.isCancelled }
+                document = userDocument.fillingSupplementaryLyrics(from: appleDocument)
+            } else {
+                document = userDocument
+            }
         } else {
             let appleDocument = provider.lyrics(for: track) { Task.isCancelled }
             if !appleDocument.lines.isEmpty || !(appleDocument.plainText ?? "").isEmpty {
@@ -47,6 +54,7 @@ final class LyricsService: @unchecked Sendable {
             }
         }
 
+        guard !Task.isCancelled else { return .empty }
         let userTranslations = userStore.translations(for: track)
         if !userTranslations.isEmpty {
             document = userStore.applyingTranslations(userTranslations, to: document)

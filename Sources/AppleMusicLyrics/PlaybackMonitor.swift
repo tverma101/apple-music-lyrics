@@ -34,6 +34,7 @@ final class PlaybackMonitor {
         let state: String?
         let sampledAt: TimeInterval?
         let error: String?
+        let localAudioPath: String?
     }
 
     private var timer: Timer?
@@ -256,7 +257,10 @@ final class PlaybackMonitor {
                         album: album,
                         duration: duration,
                         position: duration > 0 ? min(elapsed, duration) : elapsed,
-                        state: state
+                        state: state,
+                        localAudioURL: response.localAudioPath.flatMap {
+                            $0.hasPrefix("/") ? URL(fileURLWithPath: $0) : nil
+                        }
                     )
                 )
             )

@@ -1,5 +1,4 @@
 import AppKit
-import CoreVideo
 import QuartzCore
 import SwiftUI
 
@@ -587,7 +586,7 @@ private final class HoverTrackingView: NSView {
 
 // MARK: - Lyrics canvas
 
-private final class LyricsCanvasView: NSView {
+final class LyricsCanvasView: NSView {
     private struct PendingLyricClick {
         let lineIndex: Int
         let screenLocation: NSPoint
@@ -602,7 +601,6 @@ private final class LyricsCanvasView: NSView {
         static let manualScrollFollowDelay: TimeInterval = 3
         static let lineTapProgressFreezeDuration: TimeInterval = 0.55
         static let featherWidth: CGFloat = 10
-        static let animationHeadstart: TimeInterval = 0
         static let clickDragThreshold: CGFloat = 5
     }
 
@@ -679,11 +677,9 @@ private final class LyricsCanvasView: NSView {
     private var lineHeights: [CGFloat] = []
     private var geometryWidth: CGFloat = 0
     private var geometryScale: CGFloat = 0
-    private var geometryLinesID: [String] = []
+    private var needsGeometryRebuild = true
 
-    private lazy var displayLink = DisplayLinkDriver { [weak self] in
-        self?.updateLayerPresentation()
-    }
+    private var boundaryTimer: Timer?
     private var isLiveResizing = false
     private var liveResizeBaseSize: NSSize = .zero
     private var liveResizeBaseTypographyScale: CGFloat = 1
@@ -707,6 +703,7 @@ private final class LyricsCanvasView: NSView {
     private var basePosition: TimeInterval = 0
     private var sampledAt = CACurrentMediaTime()
     private var isPlaying = false
+    private var trackKey: String?
 
     private let edgeMask = CAGradientLayer()
     private let lyricsLayer = NoImplicitAnimationLayer()
@@ -727,7 +724,7 @@ private final class LyricsCanvasView: NSView {
 
     deinit {
         manualScrollEndWorkItem?.cancel()
-        displayLink.stop()
+        boundaryTimer?.invalidate()
     }
 
     override var isFlipped: Bool { true }
@@ -800,9 +797,7 @@ private final class LyricsCanvasView: NSView {
             ) {
             // AppKit forbids recursively rebuilding TextKit content from layout().
             // The next playback update or resize delegate callback performs it.
-            geometryWidth = 0
-            geometryScale = 0
-            geometryLinesID = []
+            needsGeometryRebuild = true
         }
     }
 
@@ -812,29 +807,27 @@ private final class LyricsCanvasView: NSView {
         hasWordTiming = document.hasKaraoke
         message = nil
         plainText = nil
-        updateClock(track)
-        activeIndex = document.lineIndex(at: track.position)
+        _ = updateClock(track)
         if changed {
-            invalidateGeometry()
+            activeIndex = nil
+            needsGeometryRebuild = true
         }
-        rebuildLayersIfNeeded()
         updateLayerPresentation(animateLineChange: false)
-        updateTimerState()
         needsDisplay = true
     }
 
     func update(track: TrackInfo, lyrics: LyricsDocument) {
-        if lyrics.lines != lines {
+        if lyrics.lines != lines || lyrics.hasKaraoke != hasWordTiming {
             setLyrics(lyrics, track: track)
             return
         }
-        updateClock(track)
-        rebuildLayersIfNeeded()
-        updateLayerPresentation()
-        updateTimerState()
+        let clockChanged = updateClock(track)
+        updateLayerPresentation(resyncHighlight: clockChanged)
     }
 
     func clear() {
+        trackKey = nil
+        frozenPosition = nil
         lines = []
         message = nil
         plainText = nil
@@ -862,11 +855,8 @@ private final class LyricsCanvasView: NSView {
     }
 
     func invalidateGeometry() {
-        geometryWidth = 0
-        geometryScale = 0
-        geometryLinesID = []
+        needsGeometryRebuild = true
         if !isLiveResizing {
-            rebuildLayersIfNeeded()
             updateLayerPresentation(animateLineChange: false)
         }
         needsDisplay = true
@@ -879,7 +869,6 @@ private final class LyricsCanvasView: NSView {
         liveResizeBaseTypographyScale = typographyScale
         isLiveResizing = true
         updateLiveResize()
-        updateTimerState()
     }
 
     func updateLiveResize() {
@@ -900,7 +889,6 @@ private final class LyricsCanvasView: NSView {
         CATransaction.commit()
         liveResizeBaseSize = .zero
         invalidateGeometry()
-        updateTimerState()
     }
 
     private func applyLiveResizeTransform() {
@@ -927,17 +915,25 @@ private final class LyricsCanvasView: NSView {
         pendingLyricClick = nil
         isWindowMoving = true
         stopTimer()
+        stopHighlightAnimations()
     }
 
     func endWindowMove() {
         guard isWindowMoving else { return }
         isWindowMoving = false
-        updateTimerState()
+        updateLayerPresentation(resyncHighlight: true)
     }
 
     func setWindowVisible(_ visible: Bool) {
+        guard isWindowVisible != visible else { return }
         isWindowVisible = visible
-        updateTimerState()
+        if visible {
+            updateLayerPresentation(animateLineChange: false)
+        } else {
+            stopTimer()
+            clearKaraokeLayers()
+            needsGeometryRebuild = true
+        }
     }
 
     override func draw(_ dirtyRect: NSRect) {
@@ -959,16 +955,15 @@ private final class LyricsCanvasView: NSView {
         // Synced lyrics are persistent sublayers and never redraw through AppKit.
     }
 
-    private func rebuildLayersIfNeeded() {
-        let ids = lines.map(\.id)
+    private func rebuildLayersIfNeeded() -> Bool {
         let scale = typographyScale
         guard abs(geometryWidth - layoutSize.width) > 0.5
                 || abs(geometryScale - scale) > 0.01
-                || geometryLinesID != ids else { return }
+                || needsGeometryRebuild else { return false }
 
         geometryWidth = layoutSize.width
         geometryScale = scale
-        geometryLinesID = ids
+        needsGeometryRebuild = false
         let width = contentWidth
         var cursor: CGFloat = 0
         lineCenters = []
@@ -1012,6 +1007,7 @@ private final class LyricsCanvasView: NSView {
             karaokeLayers[index].position.y = mirroredCenter
         }
         lyricsLayer.isHidden = lines.isEmpty
+        return true
     }
 
     private func drawMessage(_ text: String) {
@@ -1070,22 +1066,26 @@ private final class LyricsCanvasView: NSView {
         )
     }
 
-    private func updateClock(_ track: TrackInfo) {
+    private func updateClock(_ track: TrackInfo) -> Bool {
         let now = CACurrentMediaTime()
-        if let frozenPosition,
-           abs(track.position - frozenPosition) < 0.8 {
+        let estimated = interpolatedPosition(at: now)
+        let playing = track.state == .playing
+        let key = track.identityKey
+        let changedTrack = key != trackKey
+        trackKey = key
+        let seekConfirmed = frozenPosition.map {
+            now >= frozenPositionDeadline || abs(track.position - $0) < 0.8
+        } ?? false
+        if seekConfirmed || changedTrack {
             self.frozenPosition = nil
             frozenPositionDeadline = 0
         }
-        let estimated = interpolatedPosition(at: now)
-        let error = track.position - estimated
-        if isPlaying, abs(error) < 0.75 {
-            basePosition = estimated + error * 0.06
-        } else {
-            basePosition = track.position
-        }
+        guard changedTrack || seekConfirmed || playing != isPlaying
+                || abs(track.position - estimated) > (playing ? 0.12 : 0) else { return false }
+        basePosition = track.position
         sampledAt = now
-        isPlaying = track.state == .playing
+        isPlaying = playing
+        return true
     }
 
     private func interpolatedPosition(at now: CFTimeInterval) -> TimeInterval {
@@ -1113,20 +1113,14 @@ private final class LyricsCanvasView: NSView {
         return result
     }
 
-    private func updateLayerPresentation(animateLineChange: Bool = true) {
-        guard !lines.isEmpty else { return }
-        if !isLiveResizing {
-            rebuildLayersIfNeeded()
-        }
-
+    private func updateLayerPresentation(animateLineChange: Bool = true, resyncHighlight: Bool = false) {
+        guard isWindowVisible, !lines.isEmpty else { return }
+        let rebuilt = !isLiveResizing && rebuildLayersIfNeeded()
         let frameTime = CACurrentMediaTime()
+        let seekExpired = frozenPosition != nil && frameTime >= frozenPositionDeadline
+        if seekExpired { frozenPosition = nil }
         let position = interpolatedPosition(at: frameTime)
-        let resolvedIndex: Int
-        if let index = lineIndex(at: position) {
-            resolvedIndex = index
-        } else {
-            resolvedIndex = 0
-        }
+        let resolvedIndex = lineIndex(at: position) ?? 0
         let lineChanged = activeIndex != resolvedIndex
         let previousIndex = activeIndex
         activeIndex = resolvedIndex
@@ -1147,25 +1141,22 @@ private final class LyricsCanvasView: NSView {
         }
         let autoFollowSuppressed = isManualScrolling || autoFollowResumeDeadline > frameTime
         let needsScrollUpdate = visualScrollIndex != scrollIndex
+        let updateHighlight = lineChanged || rebuilt || resyncHighlight || seekExpired || !animateLineChange
+        scheduleBoundary(at: frameTime, position: position, line: resolvedIndex, scrollIndex: scrollIndex)
+        guard needsLineStateUpdate || needsScrollUpdate && !autoFollowSuppressed || updateHighlight else { return }
 
         CATransaction.begin()
         CATransaction.setDisableActions(true)
         if needsLineStateUpdate || !animateLineChange {
             updateLineStates(activeIndex: resolvedIndex, animated: animateLineChange)
-            if !animateLineChange
+            if rebuilt || !animateLineChange
                 || previousIndex == nil
                 || abs((previousIndex ?? resolvedIndex) - resolvedIndex) > 1 {
                 for (index, lineLayer) in karaokeLayers.enumerated() where index != resolvedIndex {
-                    lineLayer.updateProgress(
-                        position: position + AnimationSpec.animationHeadstart,
-                        animated: animateLineChange
-                    )
+                    lineLayer.updateProgress(position: position, playing: false)
                 }
-            } else if let previousIndex, previousIndex < karaokeLayers.count {
-                karaokeLayers[previousIndex].updateProgress(
-                    position: position + AnimationSpec.animationHeadstart,
-                    animated: animateLineChange
-                )
+            } else if let previousIndex, previousIndex != resolvedIndex, karaokeLayers.indices.contains(previousIndex) {
+                karaokeLayers[previousIndex].updateProgress(position: position, playing: false)
             }
         }
         if !autoFollowSuppressed && (needsScrollUpdate || !animateLineChange) {
@@ -1177,10 +1168,12 @@ private final class LyricsCanvasView: NSView {
                 animated: animateLineChange && isContinuousAdvance
             )
         }
-        karaokeLayers[resolvedIndex].updateProgress(
-            position: position + AnimationSpec.animationHeadstart,
-            animated: animateLineChange
-        )
+        if updateHighlight {
+            karaokeLayers[resolvedIndex].updateProgress(
+                position: position,
+                playing: isPlaying && !isWindowMoving && frozenPosition == nil
+            )
+        }
         CATransaction.commit()
     }
 
@@ -1256,6 +1249,7 @@ private final class LyricsCanvasView: NSView {
         karaokeLayers = []
         visualActiveIndex = nil
         visualScrollIndex = nil
+        hoveredLineIndex = nil
         lyricsLayer.removeAnimation(forKey: "lineScroll")
         browsingIndex = nil
         isManualScrolling = false
@@ -1337,6 +1331,7 @@ private final class LyricsCanvasView: NSView {
         if let activeIndex {
             updateLineStates(activeIndex: activeIndex, animated: true)
         }
+        updateLayerPresentation()
     }
 
     private func nearestLineIndex(toScrollPosition position: CGFloat) -> Int? {
@@ -1421,7 +1416,7 @@ private final class LyricsCanvasView: NSView {
         autoFollowResumeDeadline = frozenPositionDeadline
         visualScrollIndex = nil
         scroll(to: selectedIndex, animated: true)
-        updateLayerPresentation()
+        updateLayerPresentation(resyncHighlight: true)
         onSeek?(target)
     }
 
@@ -1457,87 +1452,52 @@ private final class LyricsCanvasView: NSView {
         }
     }
 
-    private func activateTimer() {
-        guard isPlaying,
-              isWindowVisible,
-              !isWindowMoving else { return }
-        displayLink.start()
-    }
-
-    private func updateTimerState() {
-        if isPlaying, isWindowVisible, !isWindowMoving, !lines.isEmpty {
-            activateTimer()
-        } else {
-            stopTimer()
+    /// Highlight and glyph motion run on the layer tree. The app wakes for
+    /// line changes, scroll anticipation, and temporary interaction state.
+    private func scheduleBoundary(at now: CFTimeInterval, position: TimeInterval, line: Int, scrollIndex: Int) {
+        var deadline = frozenPosition.map { _ in frozenPositionDeadline } ?? .infinity
+        if !isManualScrolling, autoFollowResumeDeadline > now {
+            deadline = min(deadline, autoFollowResumeDeadline)
         }
+        if isPlaying, frozenPosition == nil {
+            if position < lines[line].time {
+                deadline = min(deadline, now + lines[line].time - position)
+            } else if lines.indices.contains(line + 1) {
+                let next = lines[line + 1].time
+                let lead = scrollIndex == line ? AnimationSpec.lineScrollHeadstart : 0
+                deadline = min(deadline, now + max(0, next - lead - position))
+            }
+        }
+        guard !isWindowMoving, deadline.isFinite else {
+            stopTimer()
+            return
+        }
+        let delay = max(0.002, deadline - CACurrentMediaTime())
+        if let boundaryTimer, abs(boundaryTimer.fireDate.timeIntervalSinceNow - delay) < 0.004 { return }
+        stopTimer()
+        let timer = Timer(timeInterval: delay, repeats: false) { [weak self] _ in
+            self?.boundaryTimer = nil
+            self?.updateLayerPresentation()
+        }
+        timer.tolerance = 0.003
+        boundaryTimer = timer
+        RunLoop.main.add(timer, forMode: .common)
     }
 
     private func stopTimer() {
-        displayLink.stop()
-    }
-}
-
-private final class DisplayLinkDriver {
-    private let onFrame: () -> Void
-    private let lock = NSLock()
-    private var displayLink: CVDisplayLink?
-    private var framePending = false
-
-    init(onFrame: @escaping () -> Void) {
-        self.onFrame = onFrame
+        boundaryTimer?.invalidate()
+        boundaryTimer = nil
     }
 
-    deinit {
-        stop()
-    }
-
-    func start() {
-        if displayLink == nil {
-            var link: CVDisplayLink?
-            guard CVDisplayLinkCreateWithActiveCGDisplays(&link) == kCVReturnSuccess,
-                  let link else { return }
-            CVDisplayLinkSetOutputCallback(
-                link,
-                { _, _, _, _, _, context in
-                    guard let context else { return kCVReturnError }
-                    Unmanaged<DisplayLinkDriver>
-                        .fromOpaque(context)
-                        .takeUnretainedValue()
-                        .scheduleFrame()
-                    return kCVReturnSuccess
-                },
-                Unmanaged.passUnretained(self).toOpaque()
-            )
-            displayLink = link
-        }
-        guard let displayLink, !CVDisplayLinkIsRunning(displayLink) else { return }
-        CVDisplayLinkStart(displayLink)
-    }
-
-    func stop() {
-        guard let displayLink, CVDisplayLinkIsRunning(displayLink) else { return }
-        CVDisplayLinkStop(displayLink)
-        lock.lock()
-        framePending = false
-        lock.unlock()
-    }
-
-    private func scheduleFrame() {
-        lock.lock()
-        guard !framePending else {
-            lock.unlock()
-            return
-        }
-        framePending = true
-        lock.unlock()
-
-        DispatchQueue.main.async { [weak self] in
-            guard let self else { return }
-            self.lock.lock()
-            self.framePending = false
-            self.lock.unlock()
-            self.onFrame()
-        }
+    private func stopHighlightAnimations() {
+        guard let activeIndex, karaokeLayers.indices.contains(activeIndex) else { return }
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        karaokeLayers[activeIndex].updateProgress(
+            position: interpolatedPosition(at: CACurrentMediaTime()),
+            playing: false
+        )
+        CATransaction.commit()
     }
 }
 
@@ -1720,26 +1680,25 @@ private final class KaraokeGlyphFragmentLayer: NoImplicitAnimationLayer {
 }
 
 private final class ProgressMaskSegmentLayer: NoImplicitAnimationLayer {
-    private let fillLayer: NoImplicitAnimationLayer
     private let gradientLayer: CAGradientLayer
     private let segmentWidth: CGFloat
     private let featherWidth: CGFloat
-    private var lastFraction: CGFloat = -1
+    private static let sweepKey = "glyphSweep"
 
     init(rect: CGRect, featherWidth: CGFloat) {
-        fillLayer = NoImplicitAnimationLayer()
         gradientLayer = CAGradientLayer()
         segmentWidth = rect.width
         self.featherWidth = min(featherWidth, max(1, rect.width))
         super.init()
         frame = rect.insetBy(dx: 0, dy: -2)
         masksToBounds = true
-        fillLayer.backgroundColor = NSColor.white.cgColor
-        gradientLayer.colors = [NSColor.white.cgColor, NSColor.clear.cgColor]
-        gradientLayer.locations = [0, 1]
+        let sweepWidth = segmentWidth + self.featherWidth
+        gradientLayer.colors = [NSColor.white.cgColor, NSColor.white.cgColor, NSColor.clear.cgColor]
+        gradientLayer.locations = [0, NSNumber(value: segmentWidth / sweepWidth), 1]
         gradientLayer.startPoint = CGPoint(x: 0, y: 0.5)
         gradientLayer.endPoint = CGPoint(x: 1, y: 0.5)
-        addSublayer(fillLayer)
+        gradientLayer.anchorPoint = .zero
+        gradientLayer.bounds = CGRect(x: 0, y: 0, width: sweepWidth, height: bounds.height)
         addSublayer(gradientLayer)
         update(fraction: 0)
     }
@@ -1752,53 +1711,38 @@ private final class ProgressMaskSegmentLayer: NoImplicitAnimationLayer {
         guard let source = layer as? ProgressMaskSegmentLayer else {
             fatalError("Unexpected layer copy")
         }
-        fillLayer = source.fillLayer
         gradientLayer = source.gradientLayer
         segmentWidth = source.segmentWidth
         featherWidth = source.featherWidth
-        lastFraction = source.lastFraction
         super.init(layer: layer)
     }
 
-    func update(fraction: Double) {
+    func update(fraction: Double, startTime: CFTimeInterval? = nil, remaining: TimeInterval = 0) {
         let fraction = CGFloat(min(1, max(0, fraction)))
-        if (fraction == 0 && lastFraction == 0)
-            || (fraction == 1 && lastFraction == 1) {
-            return
+        let origin = (fraction - 1) * segmentWidth - featherWidth
+        gradientLayer.removeAnimation(forKey: Self.sweepKey)
+        if let startTime, remaining > 0 {
+            isHidden = false
+            // A fully sung glyph stays filled once the feather leaves it.
+            gradientLayer.position.x = 0
+            let sweep = CABasicAnimation(keyPath: "position.x")
+            sweep.fromValue = origin
+            sweep.toValue = -featherWidth
+            sweep.beginTime = startTime
+            sweep.duration = remaining
+            sweep.fillMode = .backwards
+            sweep.timingFunction = CAMediaTimingFunction(name: .linear)
+            gradientLayer.add(sweep, forKey: Self.sweepKey)
+        } else {
+            isHidden = fraction == 0
+            gradientLayer.position.x = fraction >= 1 ? 0 : origin
         }
-        lastFraction = fraction
-        guard fraction > 0 else {
-            isHidden = true
-            return
-        }
-        isHidden = false
-        if fraction >= 1 {
-            fillLayer.frame = bounds
-            gradientLayer.isHidden = true
-            return
-        }
-
-        let width = segmentWidth * fraction
-        fillLayer.frame = CGRect(
-            x: 0,
-            y: 0,
-            width: max(0, width - featherWidth),
-            height: bounds.height
-        )
-        gradientLayer.isHidden = false
-        gradientLayer.frame = CGRect(
-            x: width - featherWidth,
-            y: 0,
-            width: featherWidth,
-            height: bounds.height
-        )
     }
 }
 
 private final class TimedGlyphUnitLayer: NoImplicitAnimationLayer {
     private let lift: CGFloat
     private var fragmentLayers: [KaraokeGlyphFragmentLayer] = []
-    private var isLifted = false
 
     init(size: CGSize, lift: CGFloat) {
         self.lift = lift
@@ -1818,7 +1762,6 @@ private final class TimedGlyphUnitLayer: NoImplicitAnimationLayer {
         }
         lift = source.lift
         fragmentLayers = source.fragmentLayers
-        isLifted = source.isLifted
         super.init(layer: layer)
     }
 
@@ -1831,24 +1774,21 @@ private final class TimedGlyphUnitLayer: NoImplicitAnimationLayer {
         fragmentLayers.forEach { $0.prepareForDisplay() }
     }
 
-    func setLifted(_ lifted: Bool, animated: Bool) {
-        guard isLifted != lifted else { return }
-        isLifted = lifted
-        let target = CATransform3DMakeTranslation(0, lifted ? -lift : 0, 0)
-        let current = presentation()?.transform ?? transform
+    func updateLift(elapsed: TimeInterval, playing: Bool, now: CFTimeInterval) {
+        let raised = CATransform3DMakeTranslation(0, -lift, 0)
+        let target = elapsed >= 0 || playing ? raised : CATransform3DIdentity
         transform = target
-
-        guard animated else {
-            removeAnimation(forKey: "syllableLift")
-            return
-        }
+        removeAnimation(forKey: "syllableLift")
+        guard playing, elapsed < 0.35 else { return }
         let spring = CASpringAnimation(keyPath: "transform")
-        spring.fromValue = current
+        spring.fromValue = CATransform3DIdentity
         spring.toValue = target
         spring.mass = 1
         spring.stiffness = 14
         spring.damping = 7
         spring.duration = spring.settlingDuration
+        spring.beginTime = now - elapsed
+        spring.fillMode = .backwards
         add(spring, forKey: "syllableLift")
     }
 }
@@ -2090,18 +2030,20 @@ private final class KaraokeLineLayer: NoImplicitAnimationLayer {
         }
     }
 
-    func updateProgress(position: TimeInterval, animated: Bool = true) {
+    func updateProgress(position: TimeInterval, playing: Bool) {
+        let now = playing ? convertTime(CACurrentMediaTime(), from: nil) : 0
+        let animateLift = playing && !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
         for timedMask in timedMasks {
             let duration = max(0.01, timedMask.end - timedMask.start)
+            let elapsed = position - timedMask.start
             timedMask.layer.update(
-                fraction: (position - timedMask.start) / duration
+                fraction: elapsed / duration,
+                startTime: playing ? now + max(0, -elapsed) : nil,
+                remaining: duration - max(0, elapsed)
             )
         }
         for timedUnit in timedUnits {
-            timedUnit.layer.setLifted(
-                position >= timedUnit.start,
-                animated: animated
-            )
+            timedUnit.layer.updateLift(elapsed: position - timedUnit.start, playing: animateLift, now: now)
         }
     }
 

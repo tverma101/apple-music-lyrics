@@ -17,8 +17,8 @@ https://github.com/user-attachments/assets/0540ded7-f40e-46ad-a44f-2382c24b169a
 
 - 原生 AppKit 菜单栏应用，不显示 Dock 图标
 - 使用 Apple Music TTML 实现词级卡拉 OK 高亮
-- 可选状态栏逐字高亮动画，默认关闭以降低常驻重绘开销
-- 根据 MacBook 和刘海屏自动调整状态栏宽度
+- 可选 Core Animation 状态栏逐字高亮动画
+- 可调整状态栏宽度，并选择暂停时是否继续显示歌词
 - 长歌词在状态项内部滚动，不会持续挤占其他菜单栏图标
 - 始终置顶的浮动歌词面板，支持歌词换行动画
 - 浮窗支持沉浸和紧凑桌面两种显示模式
@@ -27,7 +27,8 @@ https://github.com/user-attachments/assets/0540ded7-f40e-46ad-a44f-2382c24b169a
 - 可手动滚动浏览歌词，停止后按行吸附，并自动恢复播放跟随
 - 按显示器记忆窗口位置，可配置空间策略，并适配 macOS 26 Liquid Glass
 - 全局快捷键：`Control-Option-L` 显示/隐藏，`Control-Option-K` 锁定/解锁
-- 在状态项菜单中预览当前歌词附近的内容
+- 全屏播放器支持音量、静音和 AirPlay 控制
+- macOS 13 及更高版本支持登录时打开
 - 将当前歌词导出为 LRC（逐行/逐字）、SRT 或纯文本，可选包含翻译和音译
 - 通过 GitHub Releases 每日自动检查更新，也可从菜单手动检查。发现新版后可选择「安装并重启」
 - 切换歌曲后自动重新扫描歌词缓存
@@ -64,9 +65,10 @@ Music.app --AppleScript--> 歌曲信息和播放位置
 - Music.app
 - Music.app 已缓存歌词响应的 Apple Music Catalog 歌曲
 
-不保证任意导入的本地音乐文件都能使用。只有当 Music.app 同时缓存了与本地歌曲
-匹配的 Apple Catalog `syllable-lyrics` 响应时，才可能显示歌词。macOS 也可能
-随时清理这些缓存。
+本地音乐文件可使用同目录、同名的带时间戳 `.lrc` 文件，例如 `song.mp3` 旁边的
+`song.lrc`。优先使用 `~/Library/Application Support/AppleMusicLyrics/Lyrics/`
+中的 `<歌手> - <歌名>.lrc`。匹配的 Apple 缓存歌词可补充缺失的翻译和音译，
+同时保留本地歌词原文和时间戳。编辑与音乐文件同目录的歌词后，可点击「刷新」。
 
 从源码构建还需要 Swift 5.9 或 Xcode 15 及更高版本，以及带 Cargo 的稳定版 Rust 工具链。
 

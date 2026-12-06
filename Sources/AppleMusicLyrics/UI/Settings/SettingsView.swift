@@ -1,4 +1,5 @@
 import AppKit
+import ServiceManagement
 import SwiftUI
 
 private enum SettingsTab: String, CaseIterable, Identifiable {
@@ -113,6 +114,10 @@ private struct AppearanceSettingsPane: View {
                     .labelsHidden()
                     .frame(width: 320)
                 }
+            }
+
+            if #available(macOS 13.0, *) {
+                LoginItemSettings()
             }
 
             SettingsCard(title: L("主题配色预设", "Theme Presets")) {
@@ -426,10 +431,29 @@ private struct MenuBarExportSettingsPane: View {
                         .disabled(!state.menuBarLyricsVisible)
                     }
 
-                    Divider()
-
+                    HStack {
+                        Text(L("最大宽度", "Maximum Width"))
+                        Spacer()
+                        Picker(L("最大宽度", "Maximum Width"), selection: Binding(
+                            get: { state.menuBarWidth }, set: state.setMenuBarWidth
+                        )) {
+                            ForEach(MenuBarWidth.allCases, id: \.self) { width in
+                                Text(width.title).tag(width)
+                            }
+                        }
+                        .labelsHidden()
+                        .pickerStyle(.menu)
+                        .frame(width: 160)
+                        .disabled(!state.menuBarLyricsVisible)
+                    }
                     SettingsToggleRow(
-                        title: L("逐字高亮动画（更耗电）", "Animate Word Sweep (Uses More CPU)"),
+                        title: L("暂停时继续显示歌词", "Keep Showing Lyrics While Paused"),
+                        isOn: Binding(get: { state.menuBarShowWhilePaused }, set: state.setMenuBarShowWhilePaused)
+                    )
+                    .disabled(!state.menuBarLyricsVisible)
+                    Divider()
+                    SettingsToggleRow(
+                        title: L("逐字高亮动画", "Animate Word Sweep"),
                         isOn: Binding(
                             get: { state.menuBarLyricsSweep },
                             set: { state.setMenuBarLyricsSweep($0) }
@@ -619,6 +643,52 @@ private struct SettingsCard<Content: View>: View {
     }
 }
 
+@available(macOS 13.0, *)
+private struct LoginItemSettings: View {
+    @State private var status = SMAppService.mainApp.status
+    @State private var errorMessage: String?
+
+    var body: some View {
+        SettingsCard(title: L("启动", "Startup")) {
+            VStack(alignment: .leading, spacing: 8) {
+                SettingsToggleRow(
+                    title: L("登录时打开", "Open at Login"),
+                    isOn: Binding(
+                        get: { status == .enabled || status == .requiresApproval },
+                        set: setOpenAtLogin
+                    )
+                )
+                if status == .requiresApproval {
+                    Button(L("在系统设置中批准", "Approve in System Settings")) {
+                        SMAppService.openSystemSettingsLoginItems()
+                    }
+                }
+                if let errorMessage {
+                    Text(errorMessage).font(.caption).foregroundStyle(.secondary)
+                }
+            }
+        }
+        .onAppear { status = SMAppService.mainApp.status }
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
+            status = SMAppService.mainApp.status
+        }
+    }
+
+    private func setOpenAtLogin(_ open: Bool) {
+        defer { status = SMAppService.mainApp.status }
+        do {
+            if open {
+                try SMAppService.mainApp.register()
+            } else {
+                try SMAppService.mainApp.unregister()
+            }
+            errorMessage = nil
+        } catch {
+            errorMessage = error.localizedDescription
+        }
+    }
+}
+
 private struct SettingsToggleRow: View {
     let title: String
     @Binding var isOn: Bool
@@ -630,6 +700,7 @@ private struct SettingsToggleRow: View {
             Toggle("", isOn: $isOn)
                 .labelsHidden()
                 .toggleStyle(.switch)
+                .accessibilityLabel(title)
         }
     }
 }

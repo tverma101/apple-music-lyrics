@@ -71,6 +71,7 @@ struct ImmersiveLyricsColumn: NSViewRepresentable {
 }
 
 final class LyricsColumnView: NSView {
+    private static let retainedRowRadius = 9
     private let model: ImmersiveLyricsModel
     private(set) var state: LyricsColumnState?
     private(set) var rows: [LyricRowContainer] = []
@@ -120,11 +121,12 @@ final class LyricsColumnView: NSView {
         let old = state
         state = new
 
-        if old?.items.map(\.id) != new.items.map(\.id) || old?.metrics != new.metrics {
+        if old?.items.count != new.items.count || old?.metrics != new.metrics {
             rebuildRows(new)
-        } else {
-            refreshContent(new)
+        } else if old?.items != new.items || old?.showTranslation != new.showTranslation {
+            heights = estimatedHeights(for: new)
         }
+        refreshContent(new)
         let activeChanged = old?.activeIndex != new.activeIndex
         let scrollModeChanged = old?.isUserScrolling != new.isUserScrolling
         applyVisuals(new, animated: laidOut, cascade: activeChanged)
@@ -151,12 +153,27 @@ final class LyricsColumnView: NSView {
             addSubview(row)
             return row
         }
-        heights = Array(repeating: 0, count: rows.count)
-        refreshContent(state)
+        heights = estimatedHeights(for: state)
+    }
+
+    private func estimatedHeights(for state: LyricsColumnState) -> [CGFloat] {
+        state.items.map { item in
+            let metrics = state.metrics
+            guard let line = item.line else { return metrics.dotSize + 2 * metrics.hoverPaddingV }
+            let translationHeight = state.showTranslation && !(line.translation ?? "").isEmpty
+                ? metrics.translationSize * 1.5 : 0
+            return metrics.fontSize * 1.2 + 2 * metrics.hoverPaddingV + translationHeight
+        }
     }
 
     private func refreshContent(_ state: LyricsColumnState) {
+        let active = state.activeIndex ?? 0
         for (index, item) in state.items.enumerated() where rows.indices.contains(index) {
+            let row = rows[index]
+            if state.isSynced, !state.isUserScrolling, abs(index - active) > Self.retainedRowRadius {
+                row.releaseContent()
+                continue
+            }
             let isActive = state.isSynced && state.activeIndex == item.id
             let content = LyricRowContent(
                 model: model,
@@ -169,9 +186,8 @@ final class LyricsColumnView: NSView {
                 // Only the current line plays, so play/pause redraws one row.
                 isPlaying: isActive && state.isPlaying
             )
-            if rows[index].setContent(content, width: rowWidth(state.metrics)) {
-                heights[index] = rows[index].measuredHeight
-            }
+            row.setContent(content, width: rowWidth(state.metrics))
+            heights[index] = row.measuredHeight
         }
     }
 
@@ -265,6 +281,10 @@ final class LyricsColumnView: NSView {
         let now = CACurrentMediaTime()
         for (index, row) in rows.enumerated() {
             let distance = state.isSynced ? index - active : 0
+            if state.isSynced, !state.isUserScrolling, abs(distance) > Self.retainedRowRadius {
+                row.apply(.plain, hidden: true, animated: false, beginTime: now)
+                continue
+            }
             let unfocused = state.isUserScrolling || !state.isSynced
             var visual = LyricRowContainer.Visual.plain
             if case .line = state.items[index].kind {
@@ -281,11 +301,8 @@ final class LyricsColumnView: NSView {
                     visual.scale = 0.97
                 }
             }
-            // Rows well past the faded-out ones are hidden, so the render
-            // server skips them; when they come back they fade in from 0.
-            let hidden = state.isSynced && !state.isUserScrolling && abs(distance) > 9
             let delay = cascade && distance >= -1 ? min(Double(distance + 1) * 0.035, 0.25) : 0
-            row.apply(visual, hidden: hidden, animated: animated, beginTime: now + delay)
+            row.apply(visual, hidden: false, animated: animated, beginTime: now + delay)
         }
     }
 
@@ -324,22 +341,16 @@ final class LyricRowContainer: NSView {
         static let plain = Visual(opacity: 1, blur: 0, scale: 1)
     }
 
-    private let hosting: NSHostingView<LyricRowContentView>
+    private var hosting: NSHostingView<LyricRowContentView>?
     private(set) var content: LyricRowContent?
     private(set) var visual = Visual.plain
     private(set) var measuredHeight: CGFloat = 0
     var onHeightChange: ((CGFloat) -> Void)?
 
     init() {
-        hosting = NSHostingView(rootView: LyricRowContentView(content: nil, onHeight: { _ in }))
         super.init(frame: .zero)
         wantsLayer = true
         layerUsesCoreImageFilters = true
-        if #available(macOS 13.0, *) {
-            hosting.sizingOptions = [.intrinsicContentSize]
-        }
-        hosting.autoresizingMask = [.width, .height]
-        addSubview(hosting)
     }
 
     @available(*, unavailable)
@@ -354,17 +365,26 @@ final class LyricRowContainer: NSView {
 
     override func layout() {
         super.layout()
-        hosting.frame = bounds
+        hosting?.frame = bounds
         updateScaleTransform(animated: false, beginTime: 0)
     }
 
-    /// Returns true when the content changed and was measured again.
-    @discardableResult
-    func setContent(_ content: LyricRowContent, width: CGFloat) -> Bool {
-        guard content != self.content else { return false }
+    func setContent(_ content: LyricRowContent, width: CGFloat) {
+        guard content != self.content else { return }
         self.content = content
-        hosting.rootView = LyricRowContentView(content: content, onHeight: { [weak self] height in
-            guard let self, abs(self.measuredHeight - height) > 0.5 else { return }
+        let hosting: NSHostingView<LyricRowContentView>
+        if let existing = self.hosting {
+            hosting = existing
+        } else {
+            hosting = NSHostingView(rootView: LyricRowContentView(content: nil, onHeight: { _ in }))
+            if #available(macOS 13.0, *) { hosting.sizingOptions = [.intrinsicContentSize] }
+            hosting.autoresizingMask = [.width, .height]
+            self.hosting = hosting
+            addSubview(hosting)
+        }
+        hosting.rootView = LyricRowContentView(content: content, onHeight: { [weak self, weak hosting] height in
+            guard let self, let hosting, self.hosting === hosting,
+                  self.content == content, abs(self.measuredHeight - height) > 0.5 else { return }
             self.measuredHeight = height
             self.onHeightChange?(height)
         })
@@ -372,7 +392,14 @@ final class LyricRowContainer: NSView {
             hosting.frame.size.width = width
         }
         measuredHeight = hosting.fittingSize.height
-        return true
+    }
+
+    func releaseContent() {
+        guard let hosting else { return }
+        hosting.removeFromSuperview()
+        self.hosting = nil
+        content = nil
+        measuredHeight = 0
     }
 
     func apply(_ new: Visual, hidden: Bool, animated: Bool, beginTime: CFTimeInterval) {

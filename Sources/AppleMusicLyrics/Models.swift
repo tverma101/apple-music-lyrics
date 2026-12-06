@@ -23,9 +23,24 @@ struct TrackInfo: Equatable, Sendable {
     let duration: TimeInterval
     let position: TimeInterval
     let state: PlayerState
+    let localAudioURL: URL?
+
+    init(
+        title: String, artist: String, album: String, duration: TimeInterval,
+        position: TimeInterval, state: PlayerState, localAudioURL: URL? = nil
+    ) {
+        self.title = title
+        self.artist = artist
+        self.album = album
+        self.duration = duration
+        self.position = position
+        self.state = state
+        self.localAudioURL = localAudioURL
+    }
 
     var identityKey: String {
-        "\(artist.lowercased())|\(title.lowercased())|\(Int(duration.rounded()))"
+        [artist.lowercased(), title.lowercased(), album.lowercased(), String(duration.rounded()), localAudioURL?.path ?? ""]
+            .map { "\($0.utf8.count):\($0)" }.joined()
     }
 
     var displayName: String {
@@ -33,6 +48,13 @@ struct TrackInfo: Equatable, Sendable {
             return title
         }
         return "\(title) — \(artist)"
+    }
+
+    func atPosition(_ position: TimeInterval) -> TrackInfo {
+        TrackInfo(
+            title: title, artist: artist, album: album, duration: duration,
+            position: position, state: state, localAudioURL: localAudioURL
+        )
     }
 }
 

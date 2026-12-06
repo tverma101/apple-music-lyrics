@@ -20,21 +20,36 @@ final class UserLyricsStore: @unchecked Sendable {
 
     // MARK: - Lyrics
 
+    /// The Application Support `.lrc` wins; for a local file track, an `.lrc`
+    /// next to the audio (same basename, lowercase extension) is the fallback.
     func userLyrics(for track: TrackInfo) -> LyricsDocument? {
-        guard let url = existingFile(in: lyricsDirectoryURL, baseName: Self.baseName(for: track), ext: "lrc"),
-              let text = Self.readText(url) else {
-            return nil
+        var candidates: [URL] = []
+        if let appFile = existingFile(
+            in: lyricsDirectoryURL,
+            baseName: Self.baseName(for: track),
+            ext: "lrc"
+        ) {
+            candidates.append(appFile)
         }
-        let lines = LRCParser.parse(text)
-        guard lines.contains(where: { !$0.text.isEmpty }) else { return nil }
-        let hasWords = lines.contains { !$0.words.isEmpty }
-        return LyricsDocument(
-            lines: lines,
-            plainText: lines.map(\.text).joined(separator: "\n"),
-            source: "User file",
-            isSynced: true,
-            wordTiming: hasWords ? .exact : .none
-        )
+        if let audio = track.localAudioURL, audio.isFileURL {
+            candidates.append(audio.deletingPathExtension().appendingPathExtension("lrc"))
+        }
+        let audioFile = track.localAudioURL?.resolvingSymlinksInPath().standardizedFileURL
+        for url in candidates where url.resolvingSymlinksInPath().standardizedFileURL != audioFile {
+            // Only regular files: reading a FIFO would block forever.
+            guard Self.isRegularFile(url), let text = Self.readText(url) else { continue }
+            let lines = LRCParser.parse(text)
+            guard lines.contains(where: { !$0.text.isEmpty }) else { continue }
+            let hasWords = lines.contains { !$0.words.isEmpty }
+            return LyricsDocument(
+                lines: lines,
+                plainText: lines.map(\.text).joined(separator: "\n"),
+                source: "User file",
+                isSynced: true,
+                wordTiming: hasWords ? .exact : .none
+            )
+        }
+        return nil
     }
 
     // MARK: - Translations
@@ -282,6 +297,10 @@ final class UserLyricsStore: @unchecked Sendable {
     private static func readText(_ url: URL) -> String? {
         guard let data = try? Data(contentsOf: url) else { return nil }
         return String(data: data, encoding: .utf8)
+    }
+
+    private static func isRegularFile(_ url: URL) -> Bool {
+        (try? url.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile) == true
     }
 
     /// Exact path first, then a case/Unicode-normalization-insensitive match

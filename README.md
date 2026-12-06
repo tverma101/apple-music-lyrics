@@ -4,7 +4,7 @@
 
 An unofficial macOS menu bar app that displays synchronized lyrics for the
 current track in Music.app. It reads Apple Music's existing on-disk cache and
-does not contact a third-party lyrics service.
+can optionally look up missing lyrics on LRCLIB.
 
 ## Demo
 
@@ -20,8 +20,8 @@ https://github.com/user-attachments/assets/0540ded7-f40e-46ad-a44f-2382c24b169a
 - Native AppKit menu bar app with no Dock icon
 - Word-timed karaoke highlighting from Apple Music TTML
 - English fallback translations generated on-device when Apple has no translation
-- Optional word-sweep status bar highlighting, off by default to minimize always-on redraw cost
-- Adaptive status bar width for MacBooks and notched displays
+- Optional Core Animation word sweep in the menu bar
+- Adjustable menu-bar width and an option to keep showing lyrics while paused
 - Long lines scroll inside the status item instead of hiding other menu bar icons
 - Always-on-top floating lyrics panel with animated line changes
 - Immersive and compact desktop floating-lyrics modes
@@ -30,7 +30,8 @@ https://github.com/user-attachments/assets/0540ded7-f40e-46ad-a44f-2382c24b169a
 - Scroll through lyrics manually; the view snaps to a line and resumes playback follow automatically
 - Per-display window positions, configurable Space behavior, and native macOS 26 glass
 - Global shortcuts: `Control-Option-L` to show/hide and `Control-Option-K` to lock/unlock
-- Nearby-line preview in the status item menu
+- Full-screen player with volume, mute, and AirPlay controls
+- Open at Login on macOS 13 and later
 - Export the current lyrics as LRC (line- or word-timed), SRT, or plain text, optionally with translations and transliterations
 - Automatic daily and manual update checks through GitHub Releases, with an Install and Relaunch option
 - Automatic cache rescanning after track changes
@@ -71,9 +72,13 @@ back to scanning recent cache files.
 - Music.app
 - Apple Music catalog tracks whose lyrics response has been cached by Music.app
 
-Arbitrary imported local files are not guaranteed to work. A local track only
-works when Music.app has also cached a matching Apple catalog `syllable-lyrics`
-response. Cache entries may be evicted by macOS at any time.
+For a local audio track, put a timed `.lrc` file next to the audio with the same
+basename, such as `song.lrc` beside `song.mp3`. An LRC named
+`<Artist> - <Title>.lrc` in
+`~/Library/Application Support/AppleMusicLyrics/Lyrics/` takes precedence.
+Matching cached Apple lyrics can fill missing translations and pronunciation
+without changing your lyric text or timestamps. Use **Refresh** after editing an
+LRC next to an audio file.
 
 Building from source requires Swift 5.9 or Xcode 15 or later and a stable Rust toolchain with Cargo.
 The app links the Rust lyrics backend into the main executable. The backend handles Apple Music
