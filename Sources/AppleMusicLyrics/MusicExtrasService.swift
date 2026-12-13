@@ -228,29 +228,50 @@ final class MusicExtrasService: @unchecked Sendable {
         var errorDescription: String? { "Music isn’t running." }
     }
 
+    // Callers poll on a timer; coalesce callers that arrive while a fetch
+    // is in flight into that one AppleScript run instead of queueing a
+    // second identical request behind it on the serial queue.
+    private let extrasLock = NSLock()
+    private var extrasInFlight = false
+    private var extrasWaiters: [(MusicExtras?) -> Void] = []
+
     func fetchExtras(completion: @escaping (MusicExtras?) -> Void) {
-        queue.async { [self] in
-            guard Self.isMusicRunning, let extrasScript else {
-                DispatchQueue.main.async { completion(nil) }
-                return
-            }
-            var error: NSDictionary?
-            let descriptor = extrasScript.executeAndReturnError(&error)
-            guard error == nil, let raw = descriptor.stringValue else {
-                DispatchQueue.main.async { completion(nil) }
-                return
-            }
-            let fields = raw.components(separatedBy: delimiter)
-            var extras = MusicExtras()
-            if fields.count >= 5 {
-                extras.shuffle = fields[0].lowercased() == "true"
-                extras.repeatMode = MusicRepeatMode(appleScriptValue: fields[1])
-                extras.volume = Double(fields[2].replacingOccurrences(of: ",", with: ".")) ?? 50
-                extras.favorited = fields[3].lowercased() == "true"
-                extras.isMuted = fields[4].lowercased() == "true"
-            }
-            DispatchQueue.main.async { completion(extras) }
+        extrasLock.lock()
+        if extrasInFlight {
+            extrasWaiters.append(completion)
+            extrasLock.unlock()
+            return
         }
+        extrasInFlight = true
+        extrasWaiters = [completion]
+        extrasLock.unlock()
+
+        queue.async { [self] in
+            let result = readExtras()
+            extrasLock.lock()
+            let waiters = extrasWaiters
+            extrasWaiters = []
+            extrasInFlight = false
+            extrasLock.unlock()
+            DispatchQueue.main.async { waiters.forEach { $0(result) } }
+        }
+    }
+
+    private func readExtras() -> MusicExtras? {
+        guard Self.isMusicRunning, let extrasScript else { return nil }
+        var error: NSDictionary?
+        let descriptor = extrasScript.executeAndReturnError(&error)
+        guard error == nil, let raw = descriptor.stringValue else { return nil }
+        let fields = raw.components(separatedBy: delimiter)
+        var extras = MusicExtras()
+        if fields.count >= 5 {
+            extras.shuffle = fields[0].lowercased() == "true"
+            extras.repeatMode = MusicRepeatMode(appleScriptValue: fields[1])
+            extras.volume = Double(fields[2].replacingOccurrences(of: ",", with: ".")) ?? 50
+            extras.favorited = fields[3].lowercased() == "true"
+            extras.isMuted = fields[4].lowercased() == "true"
+        }
+        return extras
     }
 
     func fetchArtwork(fallbackURL: URL?, completion: @escaping (NSImage?) -> Void) {

@@ -25,6 +25,11 @@ final class LRCLibLyricsProvider: @unchecked Sendable {
     private let logger = DiagnosticLogger.shared
     private let lock = NSLock()
     private var cache: [String: CacheEntry] = [:]
+    private var cacheOrder: [String] = []
+
+    /// Positive entries never expire, so bound the cache to keep an
+    /// all-day session from retaining every track's lyrics forever.
+    static let maximumCachedTracks = 128
 
     init(
         baseURL: URL = URL(string: "https://lrclib.net")!,
@@ -188,11 +193,31 @@ final class LRCLibLyricsProvider: @unchecked Sendable {
         return variants.filter { !$0.title.isEmpty }
     }
 
+    // Compiled once: `sameName` folds every search result through these.
+    private static let strippedTitlePatterns: [NSRegularExpression] = [
+        try! NSRegularExpression(pattern: #"\s*[\(\[][^\)\]]*[\)\]]"#, options: .caseInsensitive),
+        try! NSRegularExpression(pattern: #"\s+(feat\.?|ft\.?|featuring)\s+.*$"#, options: .caseInsensitive),
+        try! NSRegularExpression(pattern: #"\s+-\s+.*$"#, options: .caseInsensitive)
+    ]
+
+    private static let primaryArtistPattern = try! NSRegularExpression(
+        pattern: #"\s*(,|&| and | x | feat\.?\s| ft\.?\s| featuring ).*$"#,
+        options: .caseInsensitive
+    )
+
+    private static func replacing(_ regex: NSRegularExpression, in value: String) -> String {
+        regex.stringByReplacingMatches(
+            in: value,
+            range: NSRange(value.startIndex..., in: value),
+            withTemplate: ""
+        )
+    }
+
     /// Drops "(feat. …)", "[Demo]", "- Remastered 2011" style decorations.
     static func strippedTitle(_ title: String) -> String {
         var result = title
-        for pattern in [#"\s*[\(\[][^\)\]]*[\)\]]"#, #"\s+(feat\.?|ft\.?|featuring)\s+.*$"#, #"\s+-\s+.*$"#] {
-            result = result.replacingOccurrences(of: pattern, with: "", options: [.regularExpression, .caseInsensitive])
+        for pattern in strippedTitlePatterns {
+            result = replacing(pattern, in: result)
         }
         result = result.trimmingCharacters(in: .whitespaces)
         return result.isEmpty ? title : result
@@ -200,8 +225,7 @@ final class LRCLibLyricsProvider: @unchecked Sendable {
 
     /// The first credited artist of "A & B", "A, B", "A feat. B", "A x B".
     static func primaryArtist(_ artist: String) -> String {
-        let pattern = #"\s*(,|&| and | x | feat\.?\s| ft\.?\s| featuring ).*$"#
-        let result = artist.replacingOccurrences(of: pattern, with: "", options: [.regularExpression, .caseInsensitive])
+        let result = replacing(primaryArtistPattern, in: artist)
             .trimmingCharacters(in: .whitespaces)
         return result.isEmpty ? artist : result
     }
@@ -289,7 +313,14 @@ final class LRCLibLyricsProvider: @unchecked Sendable {
 
     private func store(_ entry: CacheEntry, for key: String) {
         lock.lock()
+        defer { lock.unlock() }
+        if cache[key] == nil, !cacheOrder.contains(key) {
+            cacheOrder.append(key)
+        }
         cache[key] = entry
-        lock.unlock()
+        while cache.count > Self.maximumCachedTracks, let oldest = cacheOrder.first {
+            cacheOrder.removeFirst()
+            cache[oldest] = nil
+        }
     }
 }

@@ -160,15 +160,17 @@ final class AppUIState: ObservableObject {
     }
 
     func apply(status: AppStatus) {
-        self.status = status
+        // `@Published` notifies even for equal assignments; guard so repeat
+        // applies do not invalidate every SwiftUI observer.
+        if self.status != status { self.status = status }
         switch status {
         case .idle, .musicNotRunning, .stopped, .error:
             updateTrackProgress(nil)
-            currentLyrics = nil
+            if currentLyrics != nil { currentLyrics = nil }
 
         case .loadingLyrics(let track), .noLyrics(let track):
             updateTrackProgress(track)
-            currentLyrics = nil
+            if currentLyrics != nil { currentLyrics = nil }
 
         case .showing(let track, let lyrics, _):
             updateTrackProgress(track)

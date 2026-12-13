@@ -11,6 +11,21 @@ final class AppleMusicCacheLyricsProvider: @unchecked Sendable {
     private let maximumCandidates = 160
     private let logger = DiagnosticLogger.shared
 
+    /// Fingerprint of the cache contents. NSURLCache writes immutable,
+    /// UUID-named files and inserts rows into Cache.db, so either directory
+    /// or database modification means new responses may exist. Timestamps
+    /// are nanoseconds since the epoch (0 when missing) because
+    /// `contentModificationDate` only has one-second precision, which would
+    /// miss writes landing in the same second as the previous scan.
+    private struct CacheFingerprint: Equatable {
+        let databaseModified: Int64
+        let walModified: Int64
+        let directoryModified: Int64
+    }
+
+    private let missLock = NSLock()
+    private var lastMiss: (key: String, fingerprint: CacheFingerprint)?
+
     init(
         fileManager: FileManager = .default,
         cacheDirectory: URL? = nil,
@@ -34,6 +49,18 @@ final class AppleMusicCacheLyricsProvider: @unchecked Sendable {
 
         let metadataMatcher = TrackMetadataMatcher(track: track)
         let decoder = JSONDecoder()
+        // Retries for a track with no cached lyrics rescan every response.
+        // When neither the database nor the cache directory changed since
+        // the last miss for this track, the scan would find the same set.
+        let fingerprint = cacheFingerprint()
+        let identityKey = track.identityKey
+        missLock.lock()
+        let miss = lastMiss
+        missLock.unlock()
+        if let miss, miss.key == identityKey, miss.fingerprint == fingerprint {
+            logger.info("Lyrics lookup skipped; cache unchanged; track=\(track.displayName)")
+            return .empty
+        }
         logger.info(
             "Lyrics lookup started; track=\(track.displayName); duration=\(Int(track.duration.rounded()))"
         )
@@ -95,8 +122,14 @@ final class AppleMusicCacheLyricsProvider: @unchecked Sendable {
         )
         guard let song = best?.song else {
             logger.warning("No matching cached lyrics response found")
+            missLock.lock()
+            lastMiss = (identityKey, fingerprint)
+            missLock.unlock()
             return .empty
         }
+        missLock.lock()
+        if lastMiss?.key == identityKey { lastMiss = nil }
+        missLock.unlock()
         if let match = best?.match {
             logger.info("Lyrics metadata matched; evidence=\(match.evidence)")
         }
@@ -139,6 +172,19 @@ final class AppleMusicCacheLyricsProvider: @unchecked Sendable {
     }
 
     // MARK: - Cache index
+
+    private func cacheFingerprint() -> CacheFingerprint {
+        func stamp(_ path: String) -> Int64 {
+            var info = stat()
+            guard stat(path, &info) == 0 else { return 0 }
+            return Int64(info.st_mtimespec.tv_sec) * 1_000_000_000 + Int64(info.st_mtimespec.tv_nsec)
+        }
+        return CacheFingerprint(
+            databaseModified: stamp(databaseURL.path),
+            walModified: stamp(databaseURL.path + "-wal"),
+            directoryModified: stamp(cacheDirectory.path)
+        )
+    }
 
     private func recentFiles(shouldCancel: () -> Bool) -> [URL] {
         // The index can contain stale paths after a Music or macOS update.
@@ -379,11 +425,23 @@ private struct ComparableMetadataText {
     var isEmpty: Bool { surface.isEmpty }
 
     init(_ value: String) {
-        surface = Self.compact(value, stripsDiacritics: true)
-        let canonical = value.applyingTransform(Self.cjkCanonicalTransform, reverse: false) ?? value
-        cjkCanonical = Self.compact(canonical, stripsDiacritics: true)
-        let latin = canonical.applyingTransform(.toLatin, reverse: false) ?? canonical
-        transliterated = Self.compact(latin, stripsDiacritics: false)
+        // For pure ASCII the script transforms below are identities and the
+        // folds reduce to lowercasing alphanumerics, so skip the ICU work.
+        // This runs for every candidate song in every cached response.
+        if value.unicodeScalars.allSatisfy({ $0.value < 128 }) {
+            let compacted = String(
+                value.lowercased().unicodeScalars.filter { CharacterSet.alphanumerics.contains($0) }
+            )
+            surface = compacted
+            cjkCanonical = compacted
+            transliterated = compacted
+        } else {
+            surface = Self.compact(value, stripsDiacritics: true)
+            let canonical = value.applyingTransform(Self.cjkCanonicalTransform, reverse: false) ?? value
+            cjkCanonical = Self.compact(canonical, stripsDiacritics: true)
+            let latin = canonical.applyingTransform(.toLatin, reverse: false) ?? canonical
+            transliterated = Self.compact(latin, stripsDiacritics: false)
+        }
         containsCJK = value.unicodeScalars.contains { Self.isCJK($0.value) }
         containsASCIILatin = value.unicodeScalars.contains {
             (65...90).contains($0.value) || (97...122).contains($0.value)

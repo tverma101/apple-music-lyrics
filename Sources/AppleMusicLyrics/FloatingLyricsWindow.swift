@@ -42,7 +42,6 @@ final class FloatingLyricsController: NSObject, NSWindowDelegate {
         configureContent()
         restoreFrame()
         applyPreferences(animated: false)
-        installModifierMonitors()
     }
 
     deinit {
@@ -248,6 +247,7 @@ final class FloatingLyricsController: NSObject, NSWindowDelegate {
         if locked && !optionHeld {
             setHovering(false)
         }
+        updateModifierMonitors()
     }
 
     func applyAppearancePreferences() {
@@ -335,7 +335,27 @@ final class FloatingLyricsController: NSObject, NSWindowDelegate {
         saveFrame()
     }
 
+    /// The monitors only do work while locked or click-through (temporary
+    /// Option interaction). A global monitor otherwise wakes the app on
+    /// every modifier change system-wide, all day.
+    private func updateModifierMonitors() {
+        let needed = AppPreferences.floatingLyricsLocked || AppPreferences.floatingLyricsClickThrough
+        if needed {
+            installModifierMonitors()
+        } else {
+            if let monitor = localModifierMonitor {
+                NSEvent.removeMonitor(monitor)
+                localModifierMonitor = nil
+            }
+            if let monitor = globalModifierMonitor {
+                NSEvent.removeMonitor(monitor)
+                globalModifierMonitor = nil
+            }
+        }
+    }
+
     private func installModifierMonitors() {
+        guard localModifierMonitor == nil else { return }
         localModifierMonitor = NSEvent.addLocalMonitorForEvents(matching: .flagsChanged) {
             [weak self] event in
             self?.applyTemporaryOptionInteraction(event.modifierFlags.contains(.option))

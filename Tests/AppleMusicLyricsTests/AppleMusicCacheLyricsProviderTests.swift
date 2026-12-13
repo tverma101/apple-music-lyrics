@@ -421,6 +421,68 @@ final class AppleMusicCacheLyricsProviderTests: XCTestCase {
     }
 
 
+    func testASCIIpunctuationAndCaseStillMatch() throws {
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent(UUID().uuidString, isDirectory: true)
+        let dataDirectory = root.appendingPathComponent("fsCachedData", isDirectory: true)
+        try FileManager.default.createDirectory(at: dataDirectory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let response = try cachedResponse(
+            title: "Test Song!",
+            artist: "TEST ARTIST",
+            localizations: ttmlLine("ASCII lyric", begin: 1, end: 2)
+        )
+        try response.write(to: dataDirectory.appendingPathComponent(UUID().uuidString))
+
+        let track = TrackInfo(
+            title: "test song",
+            artist: "Test Artist",
+            album: "Test Album",
+            duration: 180,
+            position: 1.5,
+            state: .playing
+        )
+        let document = AppleMusicCacheLyricsProvider(cacheDirectory: root).lyrics(for: track)
+        XCTAssertEqual(document.lines.first?.text, "ASCII lyric")
+    }
+
+    func testMissIsMemoizedUntilCacheDirectoryChanges() throws {
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent(UUID().uuidString, isDirectory: true)
+        let dataDirectory = root.appendingPathComponent("fsCachedData", isDirectory: true)
+        try FileManager.default.createDirectory(at: dataDirectory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let fileURL = dataDirectory.appendingPathComponent(UUID().uuidString)
+        try Data("not a matching response".utf8).write(to: fileURL)
+
+        let provider = AppleMusicCacheLyricsProvider(cacheDirectory: root)
+        let track = TrackInfo(
+            title: "Memo Song",
+            artist: "Memo Artist",
+            album: "Test Album",
+            duration: 180,
+            position: 1.5,
+            state: .playing
+        )
+        XCTAssertTrue(provider.lyrics(for: track).lines.isEmpty)
+
+        // Rewriting a file in place does not change the directory's
+        // modification date, so the memoized miss still applies.
+        let response = try cachedResponse(
+            title: "Memo Song",
+            artist: "Memo Artist",
+            localizations: ttmlLine("Memo lyric", begin: 1, end: 2)
+        )
+        try response.write(to: fileURL)
+        XCTAssertTrue(provider.lyrics(for: track).lines.isEmpty)
+
+        // A new cache file changes the directory and forces a rescan.
+        try Data().write(to: dataDirectory.appendingPathComponent("dummy"))
+        XCTAssertEqual(provider.lyrics(for: track).lines.first?.text, "Memo lyric")
+    }
+
     func testCancellationStopsCacheScanBeforeReturningMatch() throws {
         let root = FileManager.default.temporaryDirectory
             .appendingPathComponent(UUID().uuidString, isDirectory: true)

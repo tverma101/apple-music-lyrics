@@ -55,9 +55,13 @@ final class LyricsService: @unchecked Sendable {
         }
 
         guard !Task.isCancelled else { return .empty }
-        let userTranslations = userStore.translations(for: track)
-        if !userTranslations.isEmpty {
-            document = userStore.applyingTranslations(userTranslations, to: document)
+        // Translations only attach to lines; reading and parsing the user's
+        // file for an empty document (every no-lyrics retry) is wasted work.
+        if !document.lines.isEmpty {
+            let userTranslations = userStore.translations(for: track)
+            if !userTranslations.isEmpty {
+                document = userStore.applyingTranslations(userTranslations, to: document)
+            }
         }
         return await translator.addEnglishTranslations(to: document)
     }

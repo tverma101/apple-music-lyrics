@@ -20,16 +20,41 @@ private let script = NSAppleScript(source: """
         set playbackState to player state
         if playbackState is stopped then return "STOPPED"
         set t to current track
-        set localPath to ""
+        return {name of t, artist of t, album of t, playbackState as text, duration of t, player position}
+    end tell
+    """)
+private let locationScript = NSAppleScript(source: """
+    tell application "Music"
+        set t to current track
         if class of t is file track then
-            try
-                set localPath to POSIX path of (location of t)
-            end try
+            return POSIX path of (location of t)
         end if
-        return {name of t, artist of t, album of t, playbackState as text, duration of t, player position, localPath}
+        return ""
     end tell
     """)
 private let encoder = JSONEncoder()
+
+// The local file path only matters for the user-lyrics fallback next to a
+// local audio file, and it cannot change while the same track plays. Asking
+// for it on every sample costs Music two extra Apple Events per poll.
+private var cachedTrackKey: String?
+private var cachedLocalPath: String?
+
+private func localAudioPath(title: String, artist: String, album: String, duration: Double) -> String? {
+    let key = "\(title)\u{1F}\(artist)\u{1F}\(album)\u{1F}\(duration)"
+    if key != cachedTrackKey {
+        cachedTrackKey = key
+        cachedLocalPath = nil
+        if let locationScript {
+            var errorInfo: NSDictionary?
+            let result = locationScript.executeAndReturnError(&errorInfo)
+            if errorInfo == nil {
+                cachedLocalPath = result.stringValue.flatMap { $0.hasPrefix("/") ? $0 : nil }
+            }
+        }
+    }
+    return cachedLocalPath
+}
 
 private func sample() -> Response {
     guard !NSRunningApplication.runningApplications(
@@ -79,11 +104,10 @@ private func sample() -> Response {
             error: "Unexpected Music playback response."
         )
     }
-    let localPath = result.atIndex(7)?.stringValue
     return Response(
         kind: "track", title: title, artist: artist, album: album,
         duration: duration, position: max(0, position), state: state, sampledAt: sampledAt, error: nil,
-        localAudioPath: localPath.flatMap { $0.hasPrefix("/") ? $0 : nil }
+        localAudioPath: localAudioPath(title: title, artist: artist, album: album, duration: duration)
     )
 }
 

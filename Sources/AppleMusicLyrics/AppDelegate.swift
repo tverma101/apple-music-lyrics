@@ -30,6 +30,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var forceRefresh = false
     private var lastDisplayedLine: String?
     private var lastTrackKeyForUI: String?
+    private var lastAppliedPlayState: PlayerState?
     private var lastLoggedPlaybackState: String?
     private var updateTask: Task<Void, Never>?
     private var lyricsLoadTask: Task<Void, Never>?
@@ -558,22 +559,55 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                     menuBar.updateKaraokeProgress(track: track, lyrics: lyrics)
                 } else {
                     menuBar.updatePlaybackProgress(track: track)
-                    menuBar.apply(status: status)
+                    // The menu title for unsynced lyrics is only a glyph that
+                    // depends on the play state, so a full rebuild (which
+                    // resets the status item) is needed only when it flips.
+                    if lastAppliedPlayState != track.state {
+                        menuBar.apply(status: status)
+                    }
                 }
+                lastAppliedPlayState = track.state
                 floating?.updateHighlight(for: track, lyrics: lyrics)
                 return
             }
             lastTrackKeyForUI = track.identityKey
             lastDisplayedLine = currentLine
+            lastAppliedPlayState = track.state
         } else {
             guard uiState.status != status else { return }
             lastDisplayedLine = nil
             lastTrackKeyForUI = nil
+            lastAppliedPlayState = nil
+            // Loading/no-lyrics samples for the same track and play state
+            // differ only in position, which the popover reads from
+            // `currentTrack`. Skip the full status republish (SwiftUI churn,
+            // status-item relayout, floating canvas clear) on every sample;
+            // these states can persist for a whole song without lyrics.
+            if Self.samePresentation(uiState.status, status) {
+                switch status {
+                case .loadingLyrics(let track), .noLyrics(let track):
+                    uiState.updateTrackProgress(track)
+                default:
+                    break
+                }
+                return
+            }
         }
 
         uiState.apply(status: status)
         menuBar.apply(status: status)
         floating?.apply(status: status)
+    }
+
+    /// Whether two statuses present identically, ignoring playback position.
+    private static func samePresentation(_ lhs: AppStatus, _ rhs: AppStatus) -> Bool {
+        switch (lhs, rhs) {
+        case (.loadingLyrics(let lhsTrack), .loadingLyrics(let rhsTrack)),
+             (.noLyrics(let lhsTrack), .noLyrics(let rhsTrack)):
+            return lhsTrack.identityKey == rhsTrack.identityKey && lhsTrack.state == rhsTrack.state
+        default:
+            return false
+        }
     }
 
     // MARK: - Lyrics export

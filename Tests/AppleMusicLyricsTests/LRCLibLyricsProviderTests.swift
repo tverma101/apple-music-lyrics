@@ -182,6 +182,30 @@ final class LRCLibLyricsProviderTests: XCTestCase {
         XCTAssertEqual(recorder.paths, ["/api/get", "/api/search", "/api/search"])
     }
 
+    func testCacheEvictsOldestTracksBeyondLimit() async {
+        let recorder = FetchRecorder { request in
+            request.url?.path == "/api/get" ? (Data("{}".utf8), 404) : (Data("[]".utf8), 200)
+        }
+        let provider = LRCLibLyricsProvider(fetch: recorder.fetch, sleep: { _ in })
+        func track(_ index: Int) -> TrackInfo {
+            TrackInfo(
+                title: "Song \(index)", artist: "Artist", album: "",
+                duration: 200, position: 0, state: .playing
+            )
+        }
+        let limit = LRCLibLyricsProvider.maximumCachedTracks
+        for index in 0...limit {
+            _ = await provider.lyrics(for: track(index))
+        }
+        let callsAfterFill = recorder.requests.count
+
+        _ = await provider.lyrics(for: track(limit))
+        XCTAssertEqual(recorder.requests.count, callsAfterFill, "newest track should still be cached")
+
+        _ = await provider.lyrics(for: track(0))
+        XCTAssertGreaterThan(recorder.requests.count, callsAfterFill, "oldest track should have been evicted")
+    }
+
     func testSearchVariants() {
         XCTAssertEqual(LRCLibLyricsProvider.strippedTitle("Rather Be (feat. Jess Glynne)"), "Rather Be")
         XCTAssertEqual(LRCLibLyricsProvider.strippedTitle("You(th) [Demo]"), "You")

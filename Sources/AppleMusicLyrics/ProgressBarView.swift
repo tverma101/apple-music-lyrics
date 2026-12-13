@@ -182,7 +182,7 @@ final class ProgressBarView: NSView {
         let timer = Timer(timeInterval: max(0.01, nextUpdate), repeats: false) { [weak self] _ in
             MainActor.assumeIsolated { self?.refreshLabels() }
         }
-        timer.tolerance = 0.015
+        timer.tolerance = 0.05
         RunLoop.main.add(timer, forMode: .common)
         labelTimer = timer
     }

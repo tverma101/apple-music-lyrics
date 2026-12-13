@@ -113,7 +113,10 @@ final class PlaybackMonitor {
         let timer = Timer(timeInterval: interval, repeats: true) { [weak self] _ in
             self?.sampleNow(queueIfBusy: false)
         }
-        timer.tolerance = interval * 0.1
+        // Samples are advisory: views interpolate position from `sampledAt`,
+        // and play/pause/track changes arrive at once via `playerInfo`. A
+        // wide tolerance lets the system coalesce this wakeup with others.
+        timer.tolerance = max(0.25, interval * 0.2)
         self.timer = timer
         // Menu tracking switches the main run loop out of its default mode.
         // Sampling through the helper is asynchronous, so keep it active while
