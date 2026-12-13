@@ -198,6 +198,7 @@ final class ImmersiveLyricsModel: ObservableObject {
     private var chromeHideWork: DispatchWorkItem?
     private var chromeHideDeadline: CFTimeInterval = 0
     private var scrollResetWork: DispatchWorkItem?
+    private var scrollReturnWork: DispatchWorkItem?
     private var pendingExtrasUntil: CFTimeInterval = 0
     private(set) var isActive = false
 
@@ -240,6 +241,8 @@ final class ImmersiveLyricsModel: ObservableObject {
         if isAirPlayPickerOpen { isAirPlayPickerOpen = false }
         chromeHideWork?.cancel()
         chromeHideWork = nil
+        scrollReturnWork?.cancel()
+        scrollReturnWork = nil
         tickTimer?.invalidate()
         tickTimer = nil
         extrasTimer?.invalidate()
@@ -302,6 +305,8 @@ final class ImmersiveLyricsModel: ObservableObject {
             items = LyricDisplayItem.makeItems(from: newDocument)
             if !sameTrackReload {
                 activeIndex = nil
+                scrollReturnWork?.cancel()
+                scrollReturnWork = nil
                 manualScrollOffset = 0
                 isUserScrolling = false
             }
@@ -660,6 +665,8 @@ final class ImmersiveLyricsModel: ObservableObject {
 
     func scroll(by delta: CGFloat, limit: ClosedRange<CGFloat>) {
         guard isSynced || !items.isEmpty else { return }
+        scrollReturnWork?.cancel()
+        scrollReturnWork = nil
         isUserScrolling = true
         manualScrollOffset = min(max(manualScrollOffset + delta, limit.lowerBound), limit.upperBound)
         scrollResetWork?.cancel()
@@ -672,15 +679,43 @@ final class ImmersiveLyricsModel: ObservableObject {
         }
     }
 
+    /// How long the scroll-return spring takes to settle. The scrolling
+    /// flag clears only after this, so the column stays in browsing mode
+    /// (rows hosted and shown unfocused) until the offset lands.
+    static var scrollReturnSettleDelay: TimeInterval {
+        LyricsColumnView.spring(keyPath: "position.y", slow: true).settlingDuration
+    }
+
     func endManualScroll(animated: Bool) {
         scrollResetWork?.cancel()
-        guard isUserScrolling || manualScrollOffset != 0 else { return }
+        scrollResetWork = nil
+        guard isUserScrolling || manualScrollOffset != 0 else {
+            scrollReturnWork?.cancel()
+            scrollReturnWork = nil
+            return
+        }
         if animated && !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
+            // Clear only the offset here. Both values in one animation
+            // block reach the column as their final state (offset 0, not
+            // scrolling), so far rows would be hidden and released while
+            // near rows are still springing back. Keeping the flag set
+            // until the spring settles holds browsing mode for the flight.
             withAnimation(.spring(response: 0.7, dampingFraction: 0.86)) {
                 manualScrollOffset = 0
-                isUserScrolling = false
             }
+            scrollReturnWork?.cancel()
+            let work = DispatchWorkItem { [weak self] in
+                MainActor.assumeIsolated {
+                    guard let self else { return }
+                    self.scrollReturnWork = nil
+                    if self.isUserScrolling { self.isUserScrolling = false }
+                }
+            }
+            scrollReturnWork = work
+            DispatchQueue.main.asyncAfter(deadline: .now() + Self.scrollReturnSettleDelay, execute: work)
         } else {
+            scrollReturnWork?.cancel()
+            scrollReturnWork = nil
             manualScrollOffset = 0
             isUserScrolling = false
         }

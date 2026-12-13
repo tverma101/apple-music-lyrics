@@ -215,7 +215,11 @@ final class LyricsColumnView: NSView {
     private func setHeight(_ height: CGFloat, at index: Int) {
         guard heights.indices.contains(index), abs(heights[index] - height) > 0.5 else { return }
         heights[index] = height
-        relayout(animated: laidOut, cascadeFrom: nil)
+        relayout(animated: Self.shouldAnimateHeightRelayout(laidOut: laidOut, reduceMotion: Self.reduceMotionEnabled), cascadeFrom: nil)
+    }
+
+    static func shouldAnimateHeightRelayout(laidOut: Bool, reduceMotion: Bool) -> Bool {
+        laidOut && !reduceMotion
     }
 
     private func rowWidth(_ metrics: LyricsMetrics) -> CGFloat {
@@ -261,19 +265,24 @@ final class LyricsColumnView: NSView {
             // spring already in flight.
             let presentedY = row.layer?.presentation()?.position.y ?? row.layer?.position.y
             row.frame = frame
+            guard let layer = row.layer else { continue }
+            let offset = (presentedY ?? layer.position.y) - layer.position.y
+            let hasInFlightMove = layer.animation(forKey: "move") != nil
             guard animated, wasPlaced, !row.isHidden,
                   frame.maxY > -bounds.height, frame.minY < bounds.height * 2,
-                  let layer = row.layer else { continue }
-            let offset = (presentedY ?? layer.position.y) - layer.position.y
-            guard Self.shouldSpringMove(offset: offset, viewportHeight: bounds.height) else {
-                // A jump too far to travel (a seek landing inside this
-                // change, a rebuild): land at once, and drop any move
-                // still settling from the old place.
+                  Self.shouldSpringMove(offset: offset, viewportHeight: bounds.height) else {
+                // Not getting a new spring (a non-animated snap, or a
+                // jump too far to travel): drop any move still in
+                // flight, or the row stays presented where the stale
+                // spring left it instead of at its new frame.
                 layer.removeAnimation(forKey: "move")
                 continue
             }
-            let distance = active.map { index - $0 } ?? 0
-            let delay = active != nil && distance >= -1 ? min(Double(distance + 1) * 0.035, 0.25) : 0
+            let delay = Self.moveDelay(
+                distance: active.map { index - $0 } ?? 0,
+                cascades: active != nil,
+                hasInFlightMove: hasInFlightMove
+            )
             let spring = Self.spring(keyPath: "position.y", slow: slow)
             spring.fromValue = offset
             spring.toValue = 0
@@ -312,12 +321,21 @@ final class LyricsColumnView: NSView {
     }
 
     /// Whether the reader is browsing away from the sung line. Ending a
-    /// manual scroll clears `isUserScrolling` at the start of its return
-    /// animation, while the offset is still travelling back: rows must
-    /// stay hosted and visible until the offset actually lands, or the
-    /// column goes blank mid-flight.
+    /// manual scroll keeps `isUserScrolling` set until the return spring
+    /// settles (the model clears it after the flight), and a large offset
+    /// also counts: rows must stay hosted and visible until the offset
+    /// actually lands, or the column goes blank mid-flight.
     static func isBrowsing(_ state: LyricsColumnState) -> Bool {
         state.isUserScrolling || abs(state.manualScrollOffset) > state.metrics.fontSize
+    }
+
+    /// Cascade delay for a row move. Replacing a move already in flight
+    /// uses no delay: the spring starts from the presented offset, and
+    /// holding that offset motionless for the cascade (fillMode
+    /// .backwards) would freeze the row mid-flight.
+    static func moveDelay(distance: Int, cascades: Bool, hasInFlightMove: Bool) -> TimeInterval {
+        guard !hasInFlightMove, cascades, distance >= -1 else { return 0 }
+        return min(Double(distance + 1) * 0.035, 0.25)
     }
 
     /// Row opacity by distance from the current line. Lines near the
@@ -463,10 +481,19 @@ final class LyricRowContainer: NSView {
 
     func apply(_ new: Visual, hidden: Bool, animated: Bool, beginTime: CFTimeInterval) {
         if isHidden != hidden { isHidden = hidden }
-        guard new != visual, let layer else { return }
+        guard let layer else { return }
+        let animate = animated && !hidden
+        if !animate {
+            // Applying at once: drop in-flight animations so the row
+            // presents at the model values instead of wherever a stale
+            // animation had reached.
+            layer.removeAnimation(forKey: "opacity")
+            layer.removeAnimation(forKey: "blur")
+            layer.removeAnimation(forKey: "scale")
+        }
+        guard new != visual else { return }
         let old = visual
         visual = new
-        let animate = animated && !hidden
 
         if old.opacity != new.opacity {
             // Capture where the layer is actually showing before its
@@ -531,6 +558,8 @@ final class LyricRowContainer: NSView {
             animation.beginTime = beginTime
             animation.fillMode = .backwards
             layer.add(animation, forKey: "blur")
+        } else {
+            layer.removeAnimation(forKey: "blur")
         }
         // An unblurred row, such as the current line, drops the filter so
         // it is not drawn off screen every frame.
@@ -567,7 +596,15 @@ final class LyricRowContainer: NSView {
         CATransaction.setDisableActions(true)
         layer.sublayerTransform = target
         CATransaction.commit()
-        guard animated, let old else { return }
+        guard animated, let old else {
+            if !animated, old != nil {
+                // A changed value applied at once (the layout-time
+                // re-assert passes no old value and must leave an
+                // in-flight scale spring alone): drop any stale spring.
+                layer.removeAnimation(forKey: "scale")
+            }
+            return
+        }
         let animation = LyricsColumnView.spring(keyPath: "sublayerTransform")
         animation.fromValue = NSValue(caTransform3D: presented ?? scaleTransform(old))
         animation.toValue = NSValue(caTransform3D: target)

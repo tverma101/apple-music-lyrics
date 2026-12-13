@@ -35,10 +35,99 @@ final class ImmersiveHighlighterAnimationTests: XCTestCase {
     func testBrowsingCoversTheScrollReturnFlight() {
         XCTAssertFalse(LyricsColumnView.isBrowsing(state()))
         XCTAssertTrue(LyricsColumnView.isBrowsing(state(isUserScrolling: true)))
-        // The flag clears when the return animation starts; the offset
-        // is what keeps the column in browsing mode until it lands.
+        // During the return flight the model keeps the flag set until
+        // the spring settles; a large offset on its own also counts as
+        // browsing, and a small one does not.
         XCTAssertTrue(LyricsColumnView.isBrowsing(state(manualScrollOffset: -2400)))
         XCTAssertFalse(LyricsColumnView.isBrowsing(state(manualScrollOffset: -20)))
+    }
+
+    func testInterruptedMoveRestartsWithoutCascadeDelay() {
+        XCTAssertEqual(LyricsColumnView.moveDelay(distance: 0, cascades: true, hasInFlightMove: false), 0.035, accuracy: 0.001)
+        XCTAssertEqual(LyricsColumnView.moveDelay(distance: -1, cascades: true, hasInFlightMove: false), 0, accuracy: 0.001)
+        XCTAssertEqual(LyricsColumnView.moveDelay(distance: 20, cascades: true, hasInFlightMove: false), 0.25, accuracy: 0.001)
+        XCTAssertEqual(LyricsColumnView.moveDelay(distance: 20, cascades: true, hasInFlightMove: true), 0, accuracy: 0.001)
+        XCTAssertEqual(LyricsColumnView.moveDelay(distance: 3, cascades: false, hasInFlightMove: false), 0, accuracy: 0.001)
+    }
+
+    func testHeightRelayoutRespectsReduceMotion() {
+        XCTAssertTrue(LyricsColumnView.shouldAnimateHeightRelayout(laidOut: true, reduceMotion: false))
+        XCTAssertFalse(LyricsColumnView.shouldAnimateHeightRelayout(laidOut: true, reduceMotion: true))
+        XCTAssertFalse(LyricsColumnView.shouldAnimateHeightRelayout(laidOut: false, reduceMotion: false))
+    }
+
+    private func scrollingModel() -> ImmersiveLyricsModel {
+        let model = ImmersiveLyricsModel()
+        let line = LyricLine(time: 0, text: "Line", translation: "Ligne")
+        let document = LyricsDocument(
+            lines: [line], plainText: nil, source: "test", isSynced: true,
+            wordTiming: .none, artworkURL: nil
+        )
+        let track = TrackInfo(
+            title: "Song", artist: "Artist", album: "Album", duration: 120,
+            position: 0, state: .paused
+        )
+        model.apply(status: .showing(track: track, lyrics: document, currentLine: ""))
+        model.scroll(by: 600, limit: -2000 ... 2000)
+        return model
+    }
+
+    func testManualScrollReturnClearsScrollingFlagOnlyAfterSpringSettles() async {
+        let model = scrollingModel()
+        defer { model.deactivate() }
+        XCTAssertTrue(model.isUserScrolling)
+        XCTAssertEqual(model.manualScrollOffset, 600)
+
+        model.endManualScroll(animated: true)
+        XCTAssertEqual(model.manualScrollOffset, 0)
+        XCTAssertTrue(model.isUserScrolling, "the flag must stay set while the offset springs back")
+
+        var waited: TimeInterval = 0
+        while model.isUserScrolling && waited < 3 {
+            try? await Task.sleep(nanoseconds: 100_000_000)
+            waited += 0.1
+        }
+        XCTAssertFalse(model.isUserScrolling, "the flag clears once the return spring settles")
+    }
+
+    func testNewManualScrollCancelsPendingScrollReturnClear() async {
+        let model = scrollingModel()
+        defer { model.deactivate() }
+        model.endManualScroll(animated: true)
+        XCTAssertTrue(model.isUserScrolling)
+
+        model.scroll(by: 300, limit: -2000 ... 2000)
+        XCTAssertEqual(model.manualScrollOffset, 300)
+        // Wait past the original settle delay (but short of the 3.5 s
+        // idle return the new scroll armed): the cancelled clear must
+        // not fire mid-scroll.
+        let pastSettle = UInt64((ImmersiveLyricsModel.scrollReturnSettleDelay + 0.4) * 1_000_000_000)
+        try? await Task.sleep(nanoseconds: pastSettle)
+        XCTAssertTrue(model.isUserScrolling)
+        XCTAssertEqual(model.manualScrollOffset, 300)
+
+        model.endManualScroll(animated: false)
+        XCTAssertFalse(model.isUserScrolling)
+        XCTAssertEqual(model.manualScrollOffset, 0)
+    }
+
+    func testDeactivateCancelsPendingScrollReturnClear() async {
+        let model = scrollingModel()
+        model.endManualScroll(animated: true)
+        XCTAssertTrue(model.isUserScrolling)
+
+        model.deactivate()
+        let pastSettle = UInt64((ImmersiveLyricsModel.scrollReturnSettleDelay + 0.4) * 1_000_000_000)
+        try? await Task.sleep(nanoseconds: pastSettle)
+        XCTAssertTrue(model.isUserScrolling, "the deferred clear must be cancelled on deactivate")
+    }
+
+    func testNonAnimatedManualScrollReturnClearsAtOnce() {
+        let model = scrollingModel()
+        defer { model.deactivate() }
+        model.endManualScroll(animated: false)
+        XCTAssertFalse(model.isUserScrolling)
+        XCTAssertEqual(model.manualScrollOffset, 0)
     }
 
     func testMoveSpringsOnlyForShortTravel() {
