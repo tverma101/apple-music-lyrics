@@ -1,3 +1,4 @@
+import AppKit
 import QuartzCore
 import XCTest
 @testable import AppleMusicLyrics
@@ -45,6 +46,42 @@ final class ImmersivePlaybackClockTests: XCTestCase {
         model.apply(status: .noLyrics(track(position: 11.15)))
         XCTAssertEqual(model.position(), 11.15)
         XCTAssertEqual(clockUpdates, 1)
+    }
+
+    @MainActor
+    func testArtworkRefreshesWhenTheSameTrackGainsMetadataAndIgnoresStaleResults() throws {
+        var urls: [URL?] = []
+        var completions: [(NSImage?) -> Void] = []
+        let model = ImmersiveLyricsModel(artworkLoader: { url, completion in
+            urls.append(url)
+            completions.append(completion)
+        })
+        defer { model.deactivate() }
+        let track = track(position: 1)
+        model.apply(status: .loadingLyrics(track))
+        model.activate()
+        XCTAssertEqual(urls, [nil])
+        let url = try XCTUnwrap(URL(string: "https://example.invalid/cover.jpg"))
+        let line = LyricLine(time: 0, text: "Line")
+        let lyrics = LyricsDocument(lines: [line], plainText: nil, source: "test", isSynced: true, wordTiming: .none, artworkURL: url)
+        model.apply(status: .showing(track: track, lyrics: lyrics, currentLine: line.text))
+        guard completions.count == 2 else { return XCTFail("Expected a second artwork lookup when the URL arrives") }
+        XCTAssertEqual(urls, [nil, url])
+
+        let cover = NSImage(size: NSSize(width: 8, height: 8), flipped: false) { rect in
+            NSColor.systemBlue.setFill()
+            rect.fill()
+            return true
+        }
+        completions[0](cover)
+        XCTAssertNil(model.artwork, "The initial request must not win after the URL changes")
+        completions[1](cover)
+        XCTAssertTrue(model.artwork === cover)
+
+        model.apply(status: .loadingLyrics(self.track(title: "Next song", position: 0)))
+        XCTAssertNil(model.artwork, "The new track must not show the previous cover")
+        completions[1](cover)
+        XCTAssertNil(model.artwork, "A late previous-track result must not restore its cover")
     }
 
     private func track(

@@ -200,10 +200,9 @@ enum AppPreferences {
         menuBarLyricsVisible ? menuBarLyricsLanguage : .off
     }
 
-    /// Animate the word sweep in the menu bar. Off by default because every
-    /// menu-bar redraw makes macOS re-render the item in software.
+    /// Show the optional karaoke highlight as a line is sung.
     static var menuBarLyricsSweep: Bool {
-        get { defaultedBool(Key.menuBarSweep, default: false) }
+        get { defaultedBool(Key.menuBarSweep, default: true) }
         set { UserDefaults.standard.set(newValue, forKey: Key.menuBarSweep) }
     }
 

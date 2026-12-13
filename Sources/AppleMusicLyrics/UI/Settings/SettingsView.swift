@@ -453,13 +453,14 @@ private struct MenuBarExportSettingsPane: View {
                     .disabled(!state.menuBarLyricsVisible)
                     Divider()
                     SettingsToggleRow(
-                        title: L("逐字高亮动画", "Animate Word Sweep"),
+                        title: L("歌词高亮", "Karaoke Highlighting"),
                         isOn: Binding(
                             get: { state.menuBarLyricsSweep },
                             set: { state.setMenuBarLyricsSweep($0) }
                         )
                     )
                     .disabled(!state.menuBarLyricsVisible)
+                    .help(L("没有逐字时间时，将根据行时间估算。", "Word timing is estimated when only line timestamps are available."))
                 }
             }
 

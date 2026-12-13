@@ -20,9 +20,9 @@ https://github.com/user-attachments/assets/0540ded7-f40e-46ad-a44f-2382c24b169a
 - Native AppKit menu bar app with no Dock icon
 - Word-timed karaoke highlighting from Apple Music TTML
 - English fallback translations generated on-device when Apple has no translation
-- Optional Core Animation word sweep in the menu bar
-- Adjustable menu-bar width and an option to keep showing lyrics while paused
-- Long lines scroll inside the status item instead of hiding other menu bar icons
+- Toggle menu-bar lyrics and karaoke highlighting directly in the popover
+- Karaoke highlighting uses original word timing when available and estimates word timing from synced lyric lines otherwise
+- Adjustable menu-bar width fits full lines when readable and scrolls longer lines. Open the popover for the full lyric, including unsynced text.
 - Always-on-top floating lyrics panel with animated line changes
 - Immersive and compact desktop floating-lyrics modes
 - Hover controls with window locking, click-through, and Option-key temporary interaction

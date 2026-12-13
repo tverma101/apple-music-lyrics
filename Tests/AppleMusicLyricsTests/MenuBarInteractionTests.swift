@@ -14,7 +14,11 @@ final class MenuBarInteractionTests: XCTestCase {
         AppPreferences.menuBarLyricsVisible = true
         AppPreferences.menuBarLyricsSweep = false
 
-        let controller = MenuBarController(state: AppUIState())
+        let state = AppUIState()
+        let controller = MenuBarController(state: state)
+        state.onMenuBarPresentationChanged = { [weak controller] in
+            controller?.refreshPresentation()
+        }
         let properties = Mirror(reflecting: controller).children
         XCTAssertNil(properties.first { $0.label == "menuStatusItem" })
         let item = try XCTUnwrap(properties.first { $0.label == "statusItem" }?.value as? NSStatusItem)
@@ -40,12 +44,43 @@ final class MenuBarInteractionTests: XCTestCase {
             wordTiming: .none
         )
         controller.apply(status: .showing(track: track, lyrics: lyrics, currentLine: "First line"))
-        XCTAssertTrue(item.button?.title.contains("First line") == true)
+        XCTAssertEqual(item.button?.accessibilityLabel(), "First line")
 
-        AppPreferences.menuBarLyricsVisible = false
-        controller.apply(status: .showing(track: track, lyrics: lyrics, currentLine: "First line"))
+        state.setMenuBarLyricsVisible(false)
         XCTAssertTrue(item.isVisible)
         XCTAssertEqual(item.button?.title, "♪", "Hiding lyrics must collapse the one launcher rather than remove it")
+        XCTAssertEqual(item.button?.accessibilityLabel(), "Apple Music Lyrics")
+        XCTAssertNil(state.menuBarLyric)
+
+        state.setMenuBarLyricsVisible(true)
+        XCTAssertEqual(item.button?.accessibilityLabel(), "First line")
+        XCTAssertEqual(state.menuBarLyric, "First line")
+    }
+
+    func testUnsyncedLyricsKeepTheCompactLauncherRatherThanShowingTrackMetadata() throws {
+        let previousVisibility = AppPreferences.menuBarLyricsVisible
+        defer { AppPreferences.menuBarLyricsVisible = previousVisibility }
+        AppPreferences.menuBarLyricsVisible = true
+
+        let state = AppUIState()
+        let controller = MenuBarController(state: state)
+        let properties = Mirror(reflecting: controller).children
+        let item = try XCTUnwrap(properties.first { $0.label == "statusItem" }?.value as? NSStatusItem)
+        let karaokeView = try XCTUnwrap(properties.first { $0.label == "karaokeTitleView" }?.value as? NSView)
+        let track = TrackInfo(title: "Song", artist: "Artist", album: "", duration: 180, position: 2, state: .playing)
+        let lyrics = LyricsDocument(
+            lines: [LyricLine(time: 0, text: "Plain lyric")],
+            plainText: "Plain lyric",
+            source: "test",
+            isSynced: false,
+            wordTiming: .none
+        )
+        controller.apply(status: .showing(track: track, lyrics: lyrics, currentLine: track.displayName))
+
+        XCTAssertTrue(item.isVisible)
+        XCTAssertEqual(item.button?.title, "♪")
+        XCTAssertTrue(karaokeView.isHidden)
+        XCTAssertNil(state.menuBarLyric)
     }
 
     func testHiddenMenuBarLyricsCollapseSweepingTitleToOneIcon() throws {

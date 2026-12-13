@@ -9,6 +9,11 @@ struct MenuBarPopoverView: View {
     @State private var dragPosition: Double = 0
 
     private var activeTrack: TrackInfo? { state.currentTrack }
+    private var unsyncedLyrics: String? {
+        guard let lyrics = state.currentLyrics, !lyrics.isSynced else { return nil }
+        let text = lyrics.plainText ?? lyrics.lines.map(\.text).joined(separator: "\n")
+        return text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nil : text
+    }
     private var hasExportableLyrics: Bool {
         guard let lyrics = state.currentLyrics else { return false }
         return LyricsExportFormat.plainText.isAvailable(for: lyrics)
@@ -17,7 +22,26 @@ struct MenuBarPopoverView: View {
     var body: some View {
         VStack(spacing: 14) {
             playerCard
+            if let lyric = state.menuBarLyric ?? unsyncedLyrics {
+                VStack(alignment: .leading, spacing: 4) {
+                    if state.menuBarLyric == nil {
+                        Text(L("未同步歌词", "Unsynced Lyrics"))
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                    ScrollView {
+                        Text(verbatim: lyric)
+                            .font(.callout)
+                            .textSelection(.enabled)
+                            .fixedSize(horizontal: false, vertical: true)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                    }
+                    .frame(height: 58)
+                    .id(lyric)
+                }
+            }
             lyricsActions
+            menuBarOptions
             floatingOptions
             Divider()
             footerActionBar
@@ -194,6 +218,24 @@ struct MenuBarPopoverView: View {
                 state.onToggleFloating?()
             }
         }
+    }
+
+    private var menuBarOptions: some View {
+        VStack(alignment: .leading, spacing: 9) {
+            Text(L("菜单栏", "Menu Bar"))
+                .font(.system(size: 11, weight: .semibold))
+                .foregroundStyle(.secondary)
+            Toggle(L("在菜单栏显示歌词", "Show Lyrics in Menu Bar"), isOn: Binding(
+                get: { state.menuBarLyricsVisible }, set: state.setMenuBarLyricsVisible
+            ))
+            Toggle(L("歌词高亮", "Karaoke Highlighting"), isOn: Binding(
+                get: { state.menuBarLyricsSweep }, set: state.setMenuBarLyricsSweep
+            ))
+            .disabled(!state.menuBarLyricsVisible)
+            .help(L("没有逐字时间时，将根据行时间估算。", "Word timing is estimated when only line timestamps are available."))
+        }
+        .controlSize(.small)
+        .frame(maxWidth: .infinity, alignment: .leading)
     }
 
     private var floatingOptions: some View {

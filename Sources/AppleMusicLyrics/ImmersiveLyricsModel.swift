@@ -160,9 +160,17 @@ final class ImmersiveLyricsModel: ObservableObject {
     /// Lines move slightly before they are sung, as in Music.app.
     static let scrollLead: TimeInterval = 0.12
 
-    private let extrasService = MusicExtrasService()
+    private struct ArtworkRequest: Equatable {
+        let trackKey: String
+        let url: URL?
+    }
+
+    typealias ArtworkLoader = (URL?, @escaping (NSImage?) -> Void) -> Void
+    private let extrasService: MusicExtrasService
+    private let artworkLoader: ArtworkLoader
     private var document: LyricsDocument = .empty
-    private var artworkTrackKey: String?
+    private var artworkRequest: ArtworkRequest?
+    private var artworkGeneration = UUID()
     private var basePosition: TimeInterval = 0
     private var sampledAt: CFTimeInterval = CACurrentMediaTime()
     private var pendingSeekUntil: CFTimeInterval?
@@ -174,7 +182,10 @@ final class ImmersiveLyricsModel: ObservableObject {
     private var pendingExtrasUntil: CFTimeInterval = 0
     private(set) var isActive = false
 
-    init() {
+    init(artworkLoader: ArtworkLoader? = nil) {
+        let extrasService = MusicExtrasService()
+        self.extrasService = extrasService
+        self.artworkLoader = artworkLoader ?? extrasService.fetchArtwork
         showTranslation = UserDefaults.standard.object(forKey: Self.showTranslationKey) as? Bool ?? true
     }
 
@@ -198,13 +209,15 @@ final class ImmersiveLyricsModel: ObservableObject {
         RunLoop.main.add(extras, forMode: .common)
         extrasTimer = extras
         refreshExtras()
-        loadArtworkIfNeeded(force: true)
+        loadArtworkIfNeeded()
         pokeChrome()
         offerDownloadOnce()
     }
 
     func deactivate() {
         isActive = false
+        artworkRequest = nil
+        artworkGeneration = UUID()
         if isAirPlayPickerOpen { isAirPlayPickerOpen = false }
         chromeHideWork?.cancel()
         chromeHideWork = nil
@@ -219,7 +232,6 @@ final class ImmersiveLyricsModel: ObservableObject {
     func releaseArtwork() {
         guard !isActive else { return }
         artwork = nil
-        artworkTrackKey = nil
     }
 
     // MARK: - Input from the app delegate
@@ -279,9 +291,11 @@ final class ImmersiveLyricsModel: ObservableObject {
         if lyricsChanged || resync { tick() }
         if resync { onClockJump?() }
         if trackChanged {
-            loadArtworkIfNeeded(force: false)
+            artwork = nil
+            palette = .fallback
             refreshExtras()
         }
+        if trackChanged || lyricsChanged { loadArtworkIfNeeded() }
     }
 
     // MARK: - Clock
@@ -356,19 +370,29 @@ final class ImmersiveLyricsModel: ObservableObject {
 
     // MARK: - Artwork and extras
 
-    private func loadArtworkIfNeeded(force: Bool) {
-        guard isActive, let track else { return }
-        let key = track.identityKey
-        guard force || artworkTrackKey != key else { return }
-        artworkTrackKey = key
-        extrasService.fetchArtwork(fallbackURL: document.artworkURL) { [weak self] image in
-            guard let self, self.isActive, self.track?.identityKey == key else { return }
-            self.artwork = image
+    private func loadArtworkIfNeeded() {
+        guard isActive else { return }
+        let request = track.map { ArtworkRequest(trackKey: $0.identityKey, url: document.artworkURL) }
+        guard request != artworkRequest else { return }
+        artworkRequest = request
+        let generation = UUID()
+        artworkGeneration = generation
+        if let request { loadArtwork(request, generation: generation, retry: true) }
+    }
+
+    private func loadArtwork(_ request: ArtworkRequest, generation: UUID, retry: Bool) {
+        guard isActive, artworkGeneration == generation else { return }
+        artworkLoader(request.url) { [weak self] image in
+            guard let self, self.isActive, self.artworkGeneration == generation else { return }
             if let image {
+                self.artwork = image
                 let palette = ArtworkPalette.make(from: image)
                 withAnimation(.easeInOut(duration: 1.2)) { self.palette = palette }
-            } else {
-                withAnimation(.easeInOut(duration: 1.2)) { self.palette = .fallback }
+            } else if retry && self.artwork == nil {
+                // Music may expose the cover shortly after a track change.
+                DispatchQueue.main.asyncAfter(deadline: .now() + 3) { [weak self] in
+                    self?.loadArtwork(request, generation: generation, retry: false)
+                }
             }
         }
     }

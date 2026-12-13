@@ -25,6 +25,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var lyricsRequestID = UUID()
     private var showsLoadingState = false
     private var lastLyricsAttempt = Date.distantPast
+    private var missingLyricsRetryInterval: TimeInterval = 2
     private var trackChangedAt = Date.distantPast
     private var forceRefresh = false
     private var lastDisplayedLine: String?
@@ -68,13 +69,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
         uiState.onMenuBarPresentationChanged = { [weak self] in
             guard let self else { return }
-            let status = self.uiState.status
-            if case .showing(let track, let lyrics, let currentLine) = status,
-               let latestTrack = self.latestTrack, latestTrack.identityKey == track.identityKey {
-                self.menuBar.apply(status: .showing(track: latestTrack, lyrics: lyrics, currentLine: currentLine))
-            } else {
-                self.menuBar.apply(status: status)
-            }
+            self.menuBar.refreshPresentation()
         }
         uiState.onToggleFloating = { [weak self] in
             self?.floatingController().toggle()
@@ -353,6 +348,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             currentLyrics = .empty
             forceRefresh = false
             trackChangedAt = Date()
+            missingLyricsRetryInterval = 2
             appleFallbackRetryInterval = 2
             nextAppleFallbackRetryAt = Date.distantPast
             loadLyrics(for: track, showLoading: true)
@@ -391,8 +387,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         } else {
             // Music may write the lyrics response shortly after the track-change
             // notification. Rescan quietly until the local cache catches up.
-            let retryInterval: TimeInterval = inGracePeriod ? 1.0 : 2.0
+            let retryInterval: TimeInterval = inGracePeriod ? 1 : missingLyricsRetryInterval
             if Date().timeIntervalSince(lastLyricsAttempt) >= retryInterval {
+                if !inGracePeriod { missingLyricsRetryInterval = min(missingLyricsRetryInterval * 2, 30) }
                 loadLyrics(for: track, showLoading: inGracePeriod)
             }
             apply(inGracePeriod ? .loadingLyrics(track) : .noLyrics(track))
@@ -556,14 +553,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         immersive.model.apply(status: status)
         // Skip full menu rebuild when the visible lyric line is unchanged.
         if case .showing(let track, let lyrics, let currentLine) = status {
-            if lastTrackKeyForUI == track.identityKey, lastDisplayedLine == currentLine {
-                menuBar.updateKaraokeProgress(track: track, lyrics: lyrics)
+            if lastTrackKeyForUI == track.identityKey, lastDisplayedLine == currentLine, uiState.currentLyrics == lyrics {
+                if lyrics.isSynced {
+                    menuBar.updateKaraokeProgress(track: track, lyrics: lyrics)
+                } else {
+                    menuBar.updatePlaybackProgress(track: track)
+                    menuBar.apply(status: status)
+                }
                 floating?.updateHighlight(for: track, lyrics: lyrics)
                 return
             }
             lastTrackKeyForUI = track.identityKey
             lastDisplayedLine = currentLine
         } else {
+            guard uiState.status != status else { return }
             lastDisplayedLine = nil
             lastTrackKeyForUI = nil
         }

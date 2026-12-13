@@ -66,6 +66,7 @@ final class AppUIState: ObservableObject {
     @Published var currentTrack: TrackInfo?
     @Published var currentLyrics: LyricsDocument?
     @Published var artworkImage: NSImage?
+    @Published private(set) var menuBarLyric: String?
     @Published var isCheckingForUpdates = false
 
     var hasAvailableTranslation: Bool {
@@ -79,7 +80,11 @@ final class AppUIState: ObservableObject {
     // MARK: - Preferences
 
     @Published var appLanguage: AppLanguage = AppPreferences.appLanguage
-    @Published var floatingVisible: Bool = AppPreferences.floatingLyricsVisible
+    @Published var floatingVisible: Bool = AppPreferences.floatingLyricsVisible {
+        didSet {
+            if oldValue != floatingVisible { refreshArtwork() }
+        }
+    }
     @Published var floatingLocked: Bool = AppPreferences.floatingLyricsLocked
     @Published var floatingClickThrough: Bool = AppPreferences.floatingLyricsClickThrough
     @Published var floatingMode: FloatingLyricsMode = AppPreferences.floatingLyricsMode
@@ -140,6 +145,7 @@ final class AppUIState: ObservableObject {
     // MARK: - Artwork loading
 
     private var loadedArtworkURL: URL?
+    private var menuBarPopoverVisible = false
     private var artworkTask: URLSessionDataTask?
     private var artworkGeneration = 0
     private let artworkCache: NSCache<NSURL, NSImage> = {
@@ -157,31 +163,40 @@ final class AppUIState: ObservableObject {
         self.status = status
         switch status {
         case .idle, .musicNotRunning, .stopped, .error:
-            currentTrack = nil
+            updateTrackProgress(nil)
             currentLyrics = nil
-            updateArtwork(url: nil)
 
-        case .loadingLyrics(let track):
-            currentTrack = track
+        case .loadingLyrics(let track), .noLyrics(let track):
+            updateTrackProgress(track)
             currentLyrics = nil
 
         case .showing(let track, let lyrics, _):
-            currentTrack = track
-            currentLyrics = lyrics
-            updateArtwork(url: lyrics.artworkURL)
-
-        case .noLyrics(let track):
-            currentTrack = track
-            currentLyrics = nil
-            updateArtwork(url: nil)
+            updateTrackProgress(track)
+            if currentLyrics != lyrics { currentLyrics = lyrics }
         }
+        refreshArtwork()
     }
 
-    func updateTrackProgress(_ track: TrackInfo) {
-        currentTrack = track
+    func updateTrackProgress(_ track: TrackInfo?) {
+        if currentTrack != track { currentTrack = track }
     }
 
-    func updateArtwork(url: URL?) {
+    func updateMenuBarLyric(_ lyric: String?) {
+        if menuBarLyric != lyric { menuBarLyric = lyric }
+    }
+
+    func setMenuBarPopoverVisible(_ visible: Bool) {
+        menuBarPopoverVisible = visible
+        refreshArtwork()
+    }
+
+    private func refreshArtwork() {
+        let visible = floatingVisible || menuBarPopoverVisible
+        updateArtwork(url: visible ? currentLyrics?.artworkURL : nil)
+        if !visible { artworkCache.removeAllObjects() }
+    }
+
+    private func updateArtwork(url: URL?) {
         guard loadedArtworkURL != url else { return }
         loadedArtworkURL = url
         artworkGeneration &+= 1
@@ -207,6 +222,7 @@ final class AppUIState: ObservableObject {
             let cost = bitmap.bytesPerRow * bitmap.height
             DispatchQueue.main.async {
                 guard let self, self.artworkGeneration == generation else { return }
+                self.artworkTask = nil
                 self.artworkCache.setObject(image, forKey: url as NSURL, cost: cost)
                 self.artworkImage = image
             }

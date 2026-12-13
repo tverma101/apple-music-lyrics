@@ -12,12 +12,12 @@ final class PlaybackMonitor {
     }
 
     /// Positions between samples are interpolated by the views, so Music is
-    /// asked once a second while playing and every two seconds otherwise.
+    /// asked every two seconds while playing and less often while idle.
     /// Every sample also costs Music.app CPU to answer the AppleScript.
     /// Play, pause and track changes arrive at once through Music's
     /// `playerInfo` notification instead of waiting for the next sample.
-    private static let playingInterval: TimeInterval = 1.0
-    private static let idleInterval: TimeInterval = 2.0
+    private static let playingInterval: TimeInterval = 2
+    private static let idleInterval: TimeInterval = 10
     private var currentInterval: TimeInterval = 0
     private var playerInfoObserver: NSObjectProtocol?
     private var workspaceObservers: [NSObjectProtocol] = []
@@ -135,7 +135,7 @@ final class PlaybackMonitor {
                 musicDidQuit()
                 return
             }
-            schedule(interval: Self.idleInterval)
+            schedule(interval: Self.playingInterval)
         }
         if let requestStartedAt {
             guard CACurrentMediaTime() - requestStartedAt > 2 else {

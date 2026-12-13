@@ -3,13 +3,15 @@ import QuartzCore
 import SwiftUI
 
 @MainActor
-final class MenuBarController: NSObject {
+final class MenuBarController: NSObject, NSPopoverDelegate {
     private let statusItem: NSStatusItem
     private let popover = NSPopover()
     private let karaokeTitleView = KaraokeStatusTitleView()
     private let state: AppUIState
-    private var fittedCache: (input: String, width: CGFloat, output: String)?
     private var lyricBoundaryTimer: Timer?
+    private var lyricBoundary: CFTimeInterval?
+    private var lyricSample: (track: TrackInfo, lyrics: LyricsDocument, time: CFTimeInterval)?
+    private var preparedLine: (lyrics: LyricsDocument, index: Int, mode: MenuBarLyricsMode, duration: TimeInterval, line: LyricLine)?
 
     init(state: AppUIState) {
         self.state = state
@@ -31,13 +33,16 @@ final class MenuBarController: NSObject {
     /// Updates the title from a playback sample and schedules the next line.
     func updateKaraokeProgress(track: TrackInfo, lyrics: LyricsDocument) {
         updatePlaybackProgress(track: track)
-        renderLyrics(track: track, lyrics: lyrics, sampledAt: CACurrentMediaTime())
+        lyricSample = (track, lyrics, CACurrentMediaTime())
+        renderLyrics()
     }
 
-    private func renderLyrics(track: TrackInfo, lyrics: LyricsDocument, sampledAt: CFTimeInterval) {
-        cancelLyricBoundary()
-        guard AppPreferences.menuBarLyricsVisible,
-              track.state != .paused || AppPreferences.menuBarShowWhilePaused else {
+    private func renderLyrics() {
+        guard let (track, lyrics, sampledAt) = lyricSample else { return }
+        let mode = AppPreferences.menuBarLyricsMode
+        guard mode != .off, track.state != .paused || AppPreferences.menuBarShowWhilePaused else {
+            cancelLyricBoundary()
+            preparedLine = nil
             setTitle(compactTitle(for: track))
             return
         }
@@ -47,61 +52,79 @@ final class MenuBarController: NSObject {
         let estimated = track.position + elapsed
         let position = track.duration > 0 ? min(estimated, track.duration) : estimated
         let index = lyrics.lineIndex(at: position)
-        if advancing {
-            let nextIndex = index.map { $0 + 1 } ?? 0
-            if lyrics.lines.indices.contains(nextIndex) {
-                let boundary = lyrics.lines[nextIndex].time
-                if track.duration <= 0 || boundary <= track.duration {
-                    let timer = Timer(timeInterval: max(0.001, boundary - position), repeats: false) { [weak self] _ in
-                        MainActor.assumeIsolated {
-                            self?.renderLyrics(track: track, lyrics: lyrics, sampledAt: sampledAt)
-                        }
-                    }
-                    lyricBoundaryTimer = timer
-                    RunLoop.main.add(timer, forMode: .common)
-                }
-            }
+        let nextIndex = index.map { $0 + 1 } ?? 0
+        if advancing, lyrics.lines.indices.contains(nextIndex),
+           track.duration <= 0 || lyrics.lines[nextIndex].time <= track.duration {
+            scheduleLyricBoundary(at: sampledAt + (lyrics.lines[nextIndex].time - track.position))
+        } else {
+            cancelLyricBoundary()
         }
         guard let index else {
             setTitle(compactTitle(for: track))
             return
         }
-        let line: LyricLine
-        switch AppPreferences.menuBarLyricsMode {
-        case .off:
+        let line = preparedLine(in: lyrics, at: index, mode: mode, duration: track.duration)
+        guard !line.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
             setTitle(compactTitle(for: track))
             return
-        case .original:
-            line = lyrics.lines[index]
-        case .english:
-            line = Self.englishLine(in: lyrics, at: index)
         }
+        setLyricTitle(line: line, track: track.atPosition(position), sweep: AppPreferences.menuBarLyricsSweep)
+    }
 
-        if AppPreferences.menuBarLyricsSweep {
-            let timed = Self.lineWithEstimatedTiming(line, in: lyrics, at: index, duration: track.duration)
-            if timed.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                setTitle(compactTitle(for: track))
-            } else {
-                setKaraokeTitle(line: timed, track: track.atPosition(position))
-            }
-        } else {
-            let text = line.text.trimmingCharacters(in: .whitespacesAndNewlines)
-            setTitle(fitted((track.state == .paused ? "⏸ " : "") + (text.isEmpty ? "♪" : text)))
+    private func preparedLine(in lyrics: LyricsDocument, at index: Int, mode: MenuBarLyricsMode, duration: TimeInterval) -> LyricLine {
+        if let cached = preparedLine,
+           cached.index == index,
+           cached.mode == mode,
+           cached.duration == duration,
+           cached.lyrics == lyrics {
+            return cached.line
         }
+        let source = mode == .english ? Self.englishLine(in: lyrics, at: index) : lyrics.lines[index]
+        let line = Self.lineWithEstimatedTiming(source, in: lyrics, at: index, duration: duration)
+        preparedLine = (lyrics, index, mode, duration, line)
+        return line
+    }
+
+    private func scheduleLyricBoundary(at time: CFTimeInterval) {
+        if let lyricBoundary, abs(lyricBoundary - time) < 0.06 { return }
+        cancelLyricBoundary()
+        let timer = Timer(timeInterval: max(0.001, time - CACurrentMediaTime()), repeats: false) { [weak self] _ in
+            MainActor.assumeIsolated {
+                self?.cancelLyricBoundary()
+                self?.renderLyrics()
+            }
+        }
+        lyricBoundary = time
+        lyricBoundaryTimer = timer
+        RunLoop.main.add(timer, forMode: .common)
     }
 
     private func cancelLyricBoundary() {
         lyricBoundaryTimer?.invalidate()
         lyricBoundaryTimer = nil
+        lyricBoundary = nil
     }
 
     func reloadColors() {
         karaokeTitleView.reloadColors()
     }
 
+    func refreshPresentation() {
+        if lyricSample != nil {
+            renderLyrics()
+        } else {
+            apply(status: state.status)
+        }
+    }
+
     private func configurePopover() {
         popover.behavior = .transient
         popover.animates = true
+        popover.delegate = self
+    }
+
+    private func loadPopoverContent() {
+        guard popover.contentViewController == nil else { return }
         let rootView = MenuBarPopoverView(state: state) { [weak self] in
             self?.popover.performClose(nil)
         }
@@ -131,6 +154,8 @@ final class MenuBarController: NSObject {
         if popover.isShown {
             popover.performClose(sender)
         } else {
+            loadPopoverContent()
+            state.setMenuBarPopoverVisible(true)
             popover.show(relativeTo: button.bounds, of: button, preferredEdge: .minY)
             if let window = popover.contentViewController?.view.window {
                 window.makeKey()
@@ -139,25 +164,27 @@ final class MenuBarController: NSObject {
         }
     }
 
+    func popoverDidClose(_ notification: Notification) {
+        popover.contentViewController = nil
+        state.setMenuBarPopoverVisible(false)
+    }
+
     // MARK: - Public updates
 
     func apply(status: AppStatus) {
+        if case .showing(let track, let lyrics, _) = status, lyrics.isSynced {
+            updateKaraokeProgress(track: track, lyrics: lyrics)
+            return
+        }
         cancelLyricBoundary()
+        lyricSample = nil
+        preparedLine = nil
         switch status {
         case .idle, .musicNotRunning, .stopped, .loadingLyrics, .error:
             setTitle("♪")
 
-        case .showing(let track, let lyrics, let currentLine):
-            if AppPreferences.menuBarLyricsMode == .off
-                || track.state == .paused && !AppPreferences.menuBarShowWhilePaused {
-                setTitle(compactTitle(for: track))
-            } else if lyrics.isSynced {
-                updateKaraokeProgress(track: track, lyrics: lyrics)
-            } else {
-                let prefix = track.state == .paused ? "⏸ " : ""
-                let display = currentLine.isEmpty ? "♪" : menuBarText(for: currentLine, in: lyrics)
-                setTitle(fitted(prefix + display))
-            }
+        case .showing(let track, _, _):
+            setTitle(compactTitle(for: track))
 
         case .noLyrics(let track):
             setTitle(compactTitle(for: track))
@@ -166,63 +193,67 @@ final class MenuBarController: NSObject {
 
     // MARK: - Menu bar lyric presentation
 
-    /// Ordinary LRC supplies a start time for each line, not for each word.
-    /// Estimate one timed segment so the optional menu-bar sweep can fill
-    /// through that line instead of redrawing it as a static line.
+    /// Presentation-only word timing for the menu bar. Exact per-unit timings
+    /// stay untouched; line-timed lyrics and translations receive estimated
+    /// ranges inside the original line's time bounds. The estimates are never
+    /// written back to the document or exported as timing metadata.
     static func lineWithEstimatedTiming(
         _ line: LyricLine,
         in lyrics: LyricsDocument,
         at index: Int,
         duration: TimeInterval
     ) -> LyricLine {
-        guard line.words.isEmpty, !line.text.isEmpty else { return line }
-        let next = lyrics.lines.dropFirst(index + 1).first { $0.time > line.time }?.time
-        let end = next ?? (duration > line.time ? min(duration, line.time + 4) : line.time + 4)
-        return LyricLine(
-            time: line.time,
-            text: line.text,
-            words: [LyricWord(text: line.text, start: line.time, end: max(line.time + 0.01, end))],
-            translation: line.translation,
-            transliteration: line.transliteration
-        )
+        guard lyrics.lines.indices.contains(index), !line.text.isEmpty, line.time.isFinite else { return line }
+        let validWords = line.words.filter { !$0.text.isEmpty && $0.start.isFinite && $0.end.isFinite && $0.end > $0.start }
+        if validWords.count > 1, validWords.count == line.words.count { return line }
+        if validWords.count == 1, validWords.count == line.words.count, validWords[0].text != line.text { return line }
+
+        var tokens: [String] = []
+        line.text.enumerateSubstrings(in: line.text.startIndex..<line.text.endIndex, options: .byWords) { token, _, _, _ in
+            if let token, !token.isEmpty { tokens.append(token) }
+        }
+        if tokens.isEmpty { tokens = [line.text] }
+        if validWords.count == 1, validWords.count == line.words.count, tokens.count == 1,
+           lyrics.wordTiming == .exact { return line }
+
+        let next = lyrics.lines.dropFirst(index + 1).first { $0.time.isFinite && $0.time > line.time }?.time
+        let source = lyrics.lines[index]
+        let sourceStart = validWords.first?.start ?? source.words.first?.start ?? line.time
+        let start = sourceStart.isFinite ? max(line.time, sourceStart) : line.time
+        let candidate = validWords.last?.end ?? source.words.last?.end
+        let sourceEnd = candidate.flatMap { end in
+            // Line-only TTML can carry a synthetic 0.2-second whole-line span,
+            // even when other lines in the same document have exact timings.
+            end.isFinite && end > start && (source.words.count > 1 || end - start > 0.25) ? end : nil
+        }
+        let trackEnd = duration.isFinite && duration > line.time ? duration : nil
+        let limit = min(next ?? .infinity, trackEnd ?? .infinity)
+        let end = min(limit, sourceEnd ?? next ?? (start + 4))
+        guard end > start else {
+            return LyricLine(time: line.time, text: line.text, translation: line.translation, transliteration: line.transliteration)
+        }
+
+        let weights = tokens.map { max(1, $0.count) }
+        let total = weights.reduce(0, +)
+        var used = 0
+        let words = zip(tokens, weights).map { token, weight in
+            let wordStart = start + (end - start) * Double(used) / Double(total)
+            used += weight
+            let wordEnd = used == total ? end : start + (end - start) * Double(used) / Double(total)
+            return LyricWord(text: token, start: wordStart, end: wordEnd)
+        }
+        return LyricLine(time: line.time, text: line.text, words: words, translation: line.translation, transliteration: line.transliteration)
     }
 
     static func englishLine(in lyrics: LyricsDocument, at index: Int) -> LyricLine {
         let line = lyrics.lines[index]
-        guard let translation = line.translation,
+        guard let translation = line.translation, translation != line.text,
               !translation.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return line }
-        let start = line.time
-        var end = line.words.last?.end ?? 0
-        if end <= start {
-            end = index + 1 < lyrics.lines.count ? lyrics.lines[index + 1].time : start + 4
-        }
-        return LyricLine(
-            time: line.time,
-            text: translation,
-            words: [LyricWord(text: translation, start: start, end: max(end, start + 0.1))],
-            translation: line.translation,
-            transliteration: line.transliteration
-        )
-    }
-
-    /// The menu-bar text for a line in a lyrics document without timing.
-    private func menuBarText(for currentLine: String, in lyrics: LyricsDocument) -> String {
-        guard AppPreferences.menuBarLyricsMode == .english,
-              let translation = lyrics.lines.first(where: { $0.text == currentLine })?.translation,
-              !translation.isEmpty else { return currentLine }
-        return translation
+        return LyricLine(time: line.time, text: translation, translation: line.translation, transliteration: line.transliteration)
     }
 
     private func compactTitle(for track: TrackInfo) -> String {
         track.state == .paused ? "⏸" : "♪"
-    }
-
-    private func fitted(_ text: String) -> String {
-        let width = maximumTitleWidth
-        if let fittedCache, fittedCache.input == text, fittedCache.width == width { return fittedCache.output }
-        let output = fit(text, maximumWidth: width)
-        fittedCache = (text, width, output)
-        return output
     }
 
     private var maximumTitleWidth: CGFloat {
@@ -233,19 +264,6 @@ final class MenuBarController: NSObject {
             return min(150, max(110, rightArea.width * 0.22))
         }
         return preferred ?? ((screen?.frame.width ?? 1440) <= 1800 ? 140 : 160)
-    }
-
-    private func fit(_ text: String, maximumWidth: CGFloat) -> String {
-        let font = NSFont.menuBarFont(ofSize: 0)
-        func width(_ value: String) -> CGFloat {
-            (value as NSString).size(withAttributes: [.font: font]).width
-        }
-        guard width(text) > maximumWidth else { return text }
-        var characters = Array(text)
-        while characters.count > 1, width(String(characters) + "…") > maximumWidth {
-            characters.removeLast()
-        }
-        return String(characters).trimmingCharacters(in: .whitespaces) + "…"
     }
 
     // MARK: - Helpers
@@ -261,22 +279,21 @@ final class MenuBarController: NSObject {
         statusItem.length = NSStatusItem.variableLength
         statusItem.button?.attributedTitle = NSAttributedString()
         statusItem.button?.title = title
-        statusItem.button?.setAccessibilityLabel(title)
+        statusItem.button?.toolTip = "Apple Music Lyrics"
+        statusItem.button?.setAccessibilityLabel("Apple Music Lyrics")
+        state.updateMenuBarLyric(nil)
     }
 
-    private func setKaraokeTitle(line: LyricLine, track: TrackInfo) {
+    private func setLyricTitle(line: LyricLine, track: TrackInfo, sweep: Bool) {
         guard let button = statusItem.button else { return }
-        guard AppPreferences.menuBarLyricsVisible else {
-            setTitle(compactTitle(for: track))
-            return
-        }
-
         let maximumWidth = maximumTitleWidth
         if statusItem.length != maximumWidth { statusItem.length = maximumWidth }
-        let displayText = karaokeTitleView.update(line: line, track: track, limit: 120)
+        let displayText = karaokeTitleView.update(line: line, track: track, sweep: sweep)
         if !button.title.isEmpty { button.title = "" }
         if !button.attributedTitle.string.isEmpty { button.attributedTitle = NSAttributedString() }
         if button.accessibilityLabel() != displayText { button.setAccessibilityLabel(displayText) }
+        if button.toolTip != line.text { button.toolTip = line.text }
         karaokeTitleView.isHidden = false
+        state.updateMenuBarLyric(line.text)
     }
 }

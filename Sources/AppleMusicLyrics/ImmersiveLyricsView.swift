@@ -23,6 +23,7 @@ struct ImmersiveLyricsRootView: View {
             .frame(width: size.width, height: size.height)
             .overlay(alignment: .topLeading) {
                 HStack(spacing: 8) {
+                    closeControl
                     volumeControls
                     if model.chromeVisible {
                         windowControls.transition(.opacity)
@@ -99,6 +100,15 @@ struct ImmersiveLyricsRootView: View {
 
     // MARK: Window chrome
 
+    private var closeControl: some View {
+        GlassCapsule {
+            ChromeIconButton(systemName: "xmark", help: L("关闭全屏歌词", "Close Full-Screen Lyrics"), allowsKeyboardFocus: true) {
+                model.onClose?()
+            }
+            .padding(.horizontal, 4)
+        }
+    }
+
     private var volumeControls: some View {
         GlassCapsule {
             HStack(spacing: 8) {
@@ -119,11 +129,8 @@ struct ImmersiveLyricsRootView: View {
 
     private var windowControls: some View {
         GlassCapsule {
-            HStack(spacing: 2) {
-                ChromeIconButton(systemName: "xmark", help: "Close") { model.onClose?() }
-                ChromeIconButton(systemName: "pip", help: "Show compact lyrics") {
-                    model.onShowCompactLyrics?()
-                }
+            ChromeIconButton(systemName: "pip", help: "Show compact lyrics") {
+                model.onShowCompactLyrics?()
             }
             .padding(.horizontal, 4)
         }
