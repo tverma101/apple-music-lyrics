@@ -15,14 +15,48 @@ import SwiftUI
 /// A layer whose local time runs as the song position: animations added to
 /// it, or to its sublayers, use song seconds for `beginTime`.
 final class SongClockLayer: CALayer {
+    /// Drift larger than this is a jump (a seek, a pause the model has
+    /// inferred), not drift to absorb: the clock snaps to it.
+    static let snapDrift: TimeInterval = 0.3
+
+    static func shouldSnap(drift: TimeInterval) -> Bool {
+        abs(drift) > snapDrift
+    }
+
+    /// The clock speed that absorbs `drift` gradually: a handful of
+    /// percent either way, gone in about a second and a half, so the
+    /// word sweep never visibly steps.
+    static func speed(forDrift drift: TimeInterval, playing: Bool) -> Float {
+        guard playing else { return 0 }
+        let extra = min(max(drift / 1.5, -0.06), 0.06)
+        return Float(1 + extra)
+    }
+
     /// Puts the layer's local time at `position`, running or paused.
     func sync(position: TimeInterval, playing: Bool) {
+        rebase(speed: playing ? 1 : 0, toLocalTime: position)
+    }
+
+    /// Absorbs the drift to `target` without moving the time currently
+    /// shown: the clock continues from here at a slightly adjusted
+    /// speed until it is back in step.
+    func slew(to target: TimeInterval) {
+        let current = songTime
+        let drift = target - current
+        guard abs(drift) > 0.002 else {
+            if speed != 1 { rebase(speed: 1, toLocalTime: current) }
+            return
+        }
+        rebase(speed: Self.speed(forDrift: drift, playing: true), toLocalTime: current)
+    }
+
+    private func rebase(speed: Float, toLocalTime local: TimeInterval) {
         let parentNow = superlayer.map { $0.convertTime(CACurrentMediaTime(), from: nil) } ?? CACurrentMediaTime()
         CATransaction.begin()
         CATransaction.setDisableActions(true)
-        speed = playing ? 1 : 0
+        self.speed = speed
         beginTime = parentNow
-        timeOffset = position
+        timeOffset = local
         CATransaction.commit()
     }
 
@@ -38,13 +72,25 @@ final class SongClockLayer: CALayer {
 }
 
 /// Base for views that animate on a `SongClockLayer`: keeps the clock in
-/// step with the model, checking twice a second (a cheap comparison) and
-/// resetting it only after a seek or drift.
+/// step with the model, checking twice a second (a cheap comparison),
+/// slewing small drift away smoothly and snapping only on jumps, which
+/// the model also announces through its clock-jump observers so a seek
+/// lands at once instead of up to half a second late.
 class SongClockView: NSView {
     let clock = SongClockLayer()
-    weak var model: ImmersiveLyricsModel?
+    weak var model: ImmersiveLyricsModel? {
+        didSet {
+            guard oldValue !== model else { return }
+            if let clockJumpToken, let oldValue {
+                oldValue.removeClockJumpObserver(clockJumpToken)
+            }
+            clockJumpToken = nil
+            if window != nil { registerClockJump() }
+        }
+    }
     private var syncTimer: Timer?
     private var playing = false
+    private var clockJumpToken: UUID?
 
     override init(frame frameRect: NSRect) {
         super.init(frame: frameRect)
@@ -64,10 +110,22 @@ class SongClockView: NSView {
         if window == nil {
             syncTimer?.invalidate()
             syncTimer = nil
+            if let clockJumpToken, let model {
+                model.removeClockJumpObserver(clockJumpToken)
+            }
+            clockJumpToken = nil
         } else {
             updateContentsScale()
+            registerClockJump()
             resync(force: true)
             startTimerIfNeeded()
+        }
+    }
+
+    private func registerClockJump() {
+        guard clockJumpToken == nil, let model else { return }
+        clockJumpToken = model.addClockJumpObserver { [weak self] in
+            MainActor.assumeIsolated { self?.resync(force: true) }
         }
     }
 
@@ -88,8 +146,20 @@ class SongClockView: NSView {
     func resync(force: Bool) {
         guard let model else { return }
         let target = model.position()
-        if force || abs(clock.songTime - target) > 0.06 || (clock.speed == 0) == playing {
+        // The model's own state, not the last value SwiftUI mirrored
+        // into `setPlaying`: a jump notice can reach this view before
+        // the next SwiftUI update does.
+        let playing = model.isPlaying
+        self.playing = playing
+        let drift = target - clock.songTime
+        if force || SongClockLayer.shouldSnap(drift: drift) || (clock.speed == 0) == playing {
             clock.sync(position: target, playing: playing)
+        } else if playing {
+            // Small drift: absorb it by running the clock a few percent
+            // fast or slow for a moment instead of stepping the sweep.
+            clock.slew(to: target)
+        } else if abs(drift) > 0.002 {
+            clock.sync(position: target, playing: false)
         }
     }
 
@@ -103,7 +173,12 @@ class SongClockView: NSView {
         syncTimer = timer
     }
 
-    deinit { syncTimer?.invalidate() }
+    deinit {
+        syncTimer?.invalidate()
+        if let clockJumpToken, let model {
+            MainActor.assumeIsolated { model.removeClockJumpObserver(clockJumpToken) }
+        }
+    }
 
     /// A layer animation that begins at song time `start` (in clock time)
     /// and holds its first and last values outside its span.
@@ -281,16 +356,21 @@ final class KaraokeLineNSView: SongClockView {
             mask.add(Self.timed(sweep, start: token.start, duration: duration), forKey: "sweep")
 
             // Each word rises a little as it is sung (smoothstep). The view
-            // is flipped, so up is negative y.
-            let rise = CABasicAnimation(keyPath: "transform.translation.y")
-            rise.fromValue = 0
-            rise.toValue = -lift
-            rise.timingFunction = CAMediaTimingFunction(controlPoints: 0.33, 0, 0.67, 1)
-            word.add(Self.timed(rise, start: token.start, duration: duration), forKey: "rise")
+            // is flipped, so up is negative y. With Reduce Motion the
+            // lift, glow and swell are dropped; the sweep still shows
+            // where the singer is.
+            let reduceMotion = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
+            if !reduceMotion {
+                let rise = CABasicAnimation(keyPath: "transform.translation.y")
+                rise.fromValue = 0
+                rise.toValue = -lift
+                rise.timingFunction = CAMediaTimingFunction(controlPoints: 0.33, 0, 0.67, 1)
+                word.add(Self.timed(rise, start: token.start, duration: duration), forKey: "rise")
+            }
 
             // Long, held words glow and swell slightly while they are sung.
             let letters = token.text.trimmingCharacters(in: .whitespaces).count
-            if duration >= 1.0, letters > 0, letters <= 9 {
+            if !reduceMotion, duration >= 1.0, letters > 0, letters <= 9 {
                 let strength = CGFloat(min(1, (duration - 0.8) / 1.2))
                 bright.shadowColor = NSColor.white.cgColor
                 bright.shadowOffset = .zero
@@ -427,9 +507,13 @@ final class InterludeDotsNSView: SongClockView {
             scales.append(CGFloat(max(scale, 0.001)))
             opacities.append(Float(opacity))
         }
-        let breathe = CAKeyframeAnimation(keyPath: "transform.scale")
-        breathe.values = scales
-        group.add(Self.timed(breathe, start: content.start, duration: length), forKey: "breathe")
+        // With Reduce Motion the dots still fill and fade, without the
+        // breathing and swelling scale.
+        if !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
+            let breathe = CAKeyframeAnimation(keyPath: "transform.scale")
+            breathe.values = scales
+            group.add(Self.timed(breathe, start: content.start, duration: length), forKey: "breathe")
+        }
         let fade = CAKeyframeAnimation(keyPath: "opacity")
         fade.values = opacities
         group.add(Self.timed(fade, start: content.start, duration: length), forKey: "fade")

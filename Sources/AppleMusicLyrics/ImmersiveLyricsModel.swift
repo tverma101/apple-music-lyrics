@@ -153,8 +153,27 @@ final class ImmersiveLyricsModel: ObservableObject {
     var onClose: (() -> Void)?
     var onChromeHidden: (() -> Void)?
     /// Called when the playback position jumps (seek, track change, resync),
-    /// so views animating the clock on their own can resync.
+    /// so views animating the clock on their own can resync. The song-clock
+    /// views register through `addClockJumpObserver` instead, so several
+    /// of them (and the progress bar, which uses this) all hear every jump;
+    /// a single slot would be overwritten by whoever registers last.
     var onClockJump: (() -> Void)?
+    private var clockJumpObservers: [UUID: () -> Void] = [:]
+
+    func addClockJumpObserver(_ handler: @escaping () -> Void) -> UUID {
+        let id = UUID()
+        clockJumpObservers[id] = handler
+        return id
+    }
+
+    func removeClockJumpObserver(_ id: UUID) {
+        clockJumpObservers[id] = nil
+    }
+
+    private func notifyClockJump() {
+        onClockJump?()
+        clockJumpObservers.values.forEach { $0() }
+    }
 
     private static let showTranslationKey = "immersiveLyrics.showTranslation"
     /// Lines move slightly before they are sung, as in Music.app.
@@ -289,7 +308,7 @@ final class ImmersiveLyricsModel: ObservableObject {
             refreshDownloadableLanguage()
         }
         if lyricsChanged || resync { tick() }
-        if resync { onClockJump?() }
+        if resync { notifyClockJump() }
         if trackChanged {
             artwork = nil
             palette = .fallback
@@ -425,7 +444,7 @@ final class ImmersiveLyricsModel: ObservableObject {
         sampledAt = now
         endManualScroll(animated: true)
         tick()
-        onClockJump?()
+        notifyClockJump()
         onSeek?(clamped)
     }
 
@@ -436,7 +455,7 @@ final class ImmersiveLyricsModel: ObservableObject {
             sampledAt = now
             isPlaying.toggle()
             tick()
-            onClockJump?()
+            notifyClockJump()
         }
         onTogglePlayPause?()
     }
@@ -656,7 +675,7 @@ final class ImmersiveLyricsModel: ObservableObject {
     func endManualScroll(animated: Bool) {
         scrollResetWork?.cancel()
         guard isUserScrolling || manualScrollOffset != 0 else { return }
-        if animated {
+        if animated && !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
             withAnimation(.spring(response: 0.7, dampingFraction: 0.86)) {
                 manualScrollOffset = 0
                 isUserScrolling = false

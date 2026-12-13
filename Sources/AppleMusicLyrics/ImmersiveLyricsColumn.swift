@@ -77,7 +77,6 @@ final class LyricsColumnView: NSView {
     private(set) var rows: [LyricRowContainer] = []
     private var heights: [CGFloat] = []
     private var laidOut = false
-    private var moveCount = 0
     private let fadeMask = CAGradientLayer()
     private let indicatorTrack = CALayer()
     private let indicatorThumb = CALayer()
@@ -114,6 +113,18 @@ final class LyricsColumnView: NSView {
         fadeMask.frame = bounds.insetBy(dx: -200, dy: 0)
         CATransaction.commit()
         relayout(animated: false, cascadeFrom: nil)
+        scheduleLaidOut()
+    }
+
+    /// Rows may only start springing once they have been placed at their
+    /// real frames, a beat after the first layout (so opening the player
+    /// does not spring every row in from the origin). Scheduling only
+    /// from `update` missed the case where the first update arrived
+    /// before any bounds existed, leaving the first line change after
+    /// opening to snap instead of springing.
+    private func scheduleLaidOut() {
+        guard !laidOut, !rows.isEmpty, bounds.height > 0 else { return }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) { [weak self] in self?.laidOut = true }
     }
 
     func update(_ new: LyricsColumnState, animated: Bool) {
@@ -129,15 +140,24 @@ final class LyricsColumnView: NSView {
         refreshContent(new)
         let activeChanged = old?.activeIndex != new.activeIndex
         let scrollModeChanged = old?.isUserScrolling != new.isUserScrolling
-        applyVisuals(new, animated: laidOut, cascade: activeChanged)
+        // A jump of more than a line or two is a seek or a reload, not the
+        // next line arriving: snap to the new place instead of springing
+        // rows across the screen from where the old line left them.
+        let activeJump = abs((new.activeIndex ?? -1) - (old?.activeIndex ?? -1))
+        let discontinuous = old != nil && activeJump > 2
+        let motionOK = !Self.reduceMotionEnabled
+        applyVisuals(
+            new,
+            animated: laidOut && motionOK && !discontinuous,
+            cascade: activeChanged && !discontinuous
+        )
         relayout(
-            animated: laidOut && (activeChanged || scrollModeChanged || animated || old?.showTranslation != new.showTranslation),
+            animated: laidOut && motionOK && !discontinuous
+                && (activeChanged || scrollModeChanged || animated || old?.showTranslation != new.showTranslation),
             cascadeFrom: activeChanged ? new.activeIndex : nil,
             slow: scrollModeChanged || (animated && !activeChanged)
         )
-        if !laidOut, !rows.isEmpty, bounds.height > 0 {
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) { [weak self] in self?.laidOut = true }
-        }
+        scheduleLaidOut()
     }
 
     // MARK: Rows
@@ -168,9 +188,10 @@ final class LyricsColumnView: NSView {
 
     private func refreshContent(_ state: LyricsColumnState) {
         let active = state.activeIndex ?? 0
+        let browsing = Self.isBrowsing(state)
         for (index, item) in state.items.enumerated() where rows.indices.contains(index) {
             let row = rows[index]
-            if state.isSynced, !state.isUserScrolling, abs(index - active) > Self.retainedRowRadius {
+            if state.isSynced, !browsing, abs(index - active) > Self.retainedRowRadius {
                 row.releaseContent()
                 continue
             }
@@ -234,24 +255,36 @@ final class LyricsColumnView: NSView {
                 width: rowWidth(metrics),
                 height: max(heights[index], 0)
             )
-            let delta = row.frame.minY - frame.minY
             let wasPlaced = row.frame != .zero
+            // Where the row is actually showing before its frame moves:
+            // the presentation position, which still includes any move
+            // spring already in flight.
+            let presentedY = row.layer?.presentation()?.position.y ?? row.layer?.position.y
             row.frame = frame
-            guard animated, wasPlaced, abs(delta) > 0.5, !row.isHidden,
+            guard animated, wasPlaced, !row.isHidden,
                   frame.maxY > -bounds.height, frame.minY < bounds.height * 2,
                   let layer = row.layer else { continue }
+            let offset = (presentedY ?? layer.position.y) - layer.position.y
+            guard Self.shouldSpringMove(offset: offset, viewportHeight: bounds.height) else {
+                // A jump too far to travel (a seek landing inside this
+                // change, a rebuild): land at once, and drop any move
+                // still settling from the old place.
+                layer.removeAnimation(forKey: "move")
+                continue
+            }
             let distance = active.map { index - $0 } ?? 0
             let delay = active != nil && distance >= -1 ? min(Double(distance + 1) * 0.035, 0.25) : 0
             let spring = Self.spring(keyPath: "position.y", slow: slow)
-            spring.fromValue = delta
+            spring.fromValue = offset
             spring.toValue = 0
             spring.isAdditive = true
             spring.beginTime = now + delay
             spring.fillMode = .backwards
-            // Unique keys let a new move stack on one still settling, so
-            // fast line changes stay smooth instead of jumping.
-            moveCount &+= 1
-            layer.add(spring, forKey: "move\(moveCount)")
+            // One key, replaced each move, starting from the presented
+            // offset above: a new move interrupts the old one where it
+            // actually is instead of stacking additive springs whose
+            // offsets add up and fight.
+            layer.add(spring, forKey: "move")
         }
         CATransaction.commit()
 
@@ -274,27 +307,53 @@ final class LyricsColumnView: NSView {
         return animation
     }
 
+    static var reduceMotionEnabled: Bool {
+        NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
+    }
+
+    /// Whether the reader is browsing away from the sung line. Ending a
+    /// manual scroll clears `isUserScrolling` at the start of its return
+    /// animation, while the offset is still travelling back: rows must
+    /// stay hosted and visible until the offset actually lands, or the
+    /// column goes blank mid-flight.
+    static func isBrowsing(_ state: LyricsColumnState) -> Bool {
+        state.isUserScrolling || abs(state.manualScrollOffset) > state.metrics.fontSize
+    }
+
+    /// Row opacity by distance from the current line. Lines near the
+    /// current one are fully shown; further ones taper to nothing by
+    /// eight lines out instead of cutting off at a single distance.
+    static func rowOpacity(distance: Int, isSynced: Bool, browsing: Bool) -> CGFloat {
+        if !isSynced { return 0.92 }
+        if browsing { return 0.42 }
+        let pastFocus = max(0, abs(distance) - 4)
+        return max(0, 1 - CGFloat(pastFocus) * 0.25)
+    }
+
+    /// Whether a row move is a short travel worth springing, rather than
+    /// a jump (a seek, a rebuild) that should simply land.
+    static func shouldSpringMove(offset: CGFloat, viewportHeight: CGFloat) -> Bool {
+        abs(offset) > 0.5 && abs(offset) <= max(viewportHeight, 1)
+    }
+
     // MARK: Row visuals
 
     private func applyVisuals(_ state: LyricsColumnState, animated: Bool, cascade: Bool) {
         let active = state.activeIndex ?? 0
+        let browsing = Self.isBrowsing(state)
         let now = CACurrentMediaTime()
         for (index, row) in rows.enumerated() {
             let distance = state.isSynced ? index - active : 0
-            if state.isSynced, !state.isUserScrolling, abs(distance) > Self.retainedRowRadius {
+            if state.isSynced, !browsing, abs(distance) > Self.retainedRowRadius {
                 row.apply(.plain, hidden: true, animated: false, beginTime: now)
                 continue
             }
-            let unfocused = state.isUserScrolling || !state.isSynced
+            let unfocused = browsing || !state.isSynced
             var visual = LyricRowContainer.Visual.plain
             if case .line = state.items[index].kind {
-                if !state.isSynced {
-                    visual.opacity = 0.92
-                } else if state.isUserScrolling {
-                    visual.opacity = 0.42
-                } else {
-                    visual.opacity = abs(distance) > 7 ? 0 : 1
-                }
+                visual.opacity = Self.rowOpacity(
+                    distance: distance, isSynced: state.isSynced, browsing: browsing
+                )
                 if !unfocused, distance != 0 {
                     let steps = CGFloat(min(abs(distance), 6))
                     visual.blur = min(1.4 + (steps - 1) * 1.0, 6) * (state.metrics.fontSize / 36)
@@ -410,13 +469,17 @@ final class LyricRowContainer: NSView {
         let animate = animated && !hidden
 
         if old.opacity != new.opacity {
+            // Capture where the layer is actually showing before its
+            // model opacity moves, so an interrupted fade continues
+            // from there instead of restarting at the old target.
+            let presented = (layer.presentation()?.opacity).map { CGFloat($0) } ?? old.opacity
             CATransaction.begin()
             CATransaction.setDisableActions(true)
             layer.opacity = Float(new.opacity)
             CATransaction.commit()
             if animate {
                 let fade = CABasicAnimation(keyPath: "opacity")
-                fade.fromValue = (layer.presentation()?.opacity).map { CGFloat($0) } ?? old.opacity
+                fade.fromValue = presented
                 fade.toValue = new.opacity
                 fade.duration = 0.45
                 fade.timingFunction = CAMediaTimingFunction(name: .easeOut)
@@ -442,12 +505,18 @@ final class LyricRowContainer: NSView {
     private func setBlur(from old: CGFloat, to new: CGFloat, animated: Bool, beginTime: CFTimeInterval) {
         guard let layer else { return }
         blurRemoval?.cancel()
+        // The blur actually on screen, which a still-running fade has
+        // only partly reached. Starting the new fade at the old target
+        // instead would jump straight to that target first.
+        let presented = (layer.presentation()?.value(
+            forKeyPath: "filters.\(Self.blurName).inputRadius"
+        ) as? NSNumber).map { CGFloat($0.doubleValue) }
         CATransaction.begin()
         CATransaction.setDisableActions(true)
         if layer.filters?.isEmpty ?? true {
             guard let filter = CIFilter(name: "CIGaussianBlur") else { CATransaction.commit(); return }
             filter.name = Self.blurName
-            filter.setValue(animated ? old : new, forKey: kCIInputRadiusKey)
+            filter.setValue(presented ?? (animated ? old : new), forKey: kCIInputRadiusKey)
             layer.filters = [filter]
         }
         layer.setValue(new, forKeyPath: "filters.\(Self.blurName).inputRadius")
@@ -455,7 +524,7 @@ final class LyricRowContainer: NSView {
 
         if animated {
             let animation = CABasicAnimation(keyPath: "filters.\(Self.blurName).inputRadius")
-            animation.fromValue = old
+            animation.fromValue = presented ?? old
             animation.toValue = new
             animation.duration = 0.45
             animation.timingFunction = CAMediaTimingFunction(name: .easeOut)
@@ -491,13 +560,16 @@ final class LyricRowContainer: NSView {
     private func updateScaleTransform(animated: Bool, beginTime: CFTimeInterval, from old: CGFloat? = nil) {
         guard let layer else { return }
         let target = scaleTransform(visual.scale)
+        // The transform actually on screen, captured before the model
+        // transform moves, so an interrupted spring picks up mid-flight.
+        let presented = animated ? layer.presentation()?.sublayerTransform : nil
         CATransaction.begin()
         CATransaction.setDisableActions(true)
         layer.sublayerTransform = target
         CATransaction.commit()
         guard animated, let old else { return }
         let animation = LyricsColumnView.spring(keyPath: "sublayerTransform")
-        animation.fromValue = NSValue(caTransform3D: layer.presentation()?.sublayerTransform ?? scaleTransform(old))
+        animation.fromValue = NSValue(caTransform3D: presented ?? scaleTransform(old))
         animation.toValue = NSValue(caTransform3D: target)
         animation.beginTime = beginTime
         animation.fillMode = .backwards
@@ -850,7 +922,10 @@ private struct SyllableView: View {
                 .mask(alignment: .leading) { sweepMask }
                 .shadow(color: .white.opacity(Double(emphasis) * 0.7), radius: emphasis > 0.01 ? metrics.fontSize * 0.2 : 0)
                 .opacity(isActive || staticBright ? 1 : 0)
-                .animation(.easeOut(duration: 0.5), value: isActive)
+                // Lighting up is instant, so the highlight is there from
+                // the line's first moment; only fading back to dim once
+                // the line has been sung is animated.
+                .animation(isActive ? nil : .easeOut(duration: 0.5), value: isActive)
         }
         .fixedSize()
         .scaleEffect(1 + emphasis * 0.045, anchor: .bottom)
