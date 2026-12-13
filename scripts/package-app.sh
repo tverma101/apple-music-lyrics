@@ -37,6 +37,7 @@ if [[ "$UNIVERSAL" == "1" ]]; then
 fi
 
 echo "→ Building release binary…"
+UNIVERSAL="$UNIVERSAL" "$ROOT/scripts/build-backend.sh"
 swift build "${BUILD_ARGS[@]}"
 
 BIN_DIR="$(swift build "${BUILD_ARGS[@]}" --show-bin-path)"
@@ -83,11 +84,11 @@ cat > "$CONTENTS/Info.plist" <<'PLIST'
   <key>CFBundleVersion</key>
   <string>1</string>
   <key>LSMinimumSystemVersion</key>
-  <string>13.0</string>
+  <string>12.0</string>
   <key>LSUIElement</key>
   <true/>
   <key>NSAppleEventsUsageDescription</key>
-  <string>Apple Music Lyrics needs to read the currently playing track from the Music app.</string>
+  <string>Apple Music Lyrics reads playback information and controls playback and audio outputs in Music.</string>
   <key>NSHighResolutionCapable</key>
   <true/>
 </dict>

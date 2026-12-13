@@ -210,6 +210,41 @@ final class AppleMusicCacheLyricsProviderTests: XCTestCase {
         XCTAssertEqual(document.wordTiming, .exact)
     }
 
+    func testIndexedVisitorCanStopAfterTheNewestRow() throws {
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent(UUID().uuidString, isDirectory: true)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let databaseURL = root.appendingPathComponent("Cache.db")
+        try runSQLite(
+            databaseURL,
+            sql: """
+            CREATE TABLE cfurl_cache_response(entry_ID INTEGER PRIMARY KEY, request_key TEXT, time_stamp TEXT);
+            CREATE TABLE cfurl_cache_receiver_data(entry_ID INTEGER PRIMARY KEY, isDataOnFS INTEGER, receiver_data BLOB);
+            INSERT INTO cfurl_cache_response VALUES
+              (1, 'https://example.test/syllable-lyrics/old', '2026-01-01'),
+              (2, 'https://example.test/syllable-lyrics/new', '2026-01-02');
+            INSERT INTO cfurl_cache_receiver_data VALUES(1, 0, X'6F6C64'), (2, 0, X'6E6577');
+            """
+        )
+
+        var visited: [String] = []
+        try RustLyricsBackend.visitCacheRows(at: databaseURL, limit: 160) { isFile, payload in
+            XCTAssertFalse(isFile)
+            visited.append(String(decoding: payload, as: UTF8.self))
+            return false
+        }
+        XCTAssertEqual(visited, ["new"])
+
+        visited.removeAll()
+        try RustLyricsBackend.visitCacheRows(at: databaseURL, limit: 160) { _, payload in
+            visited.append(String(decoding: payload, as: UTF8.self))
+            return true
+        }
+        XCTAssertEqual(visited, ["new", "old"])
+    }
+
     func testFallsBackToDirectoryWhenIndexedFileIsMissing() throws {
         let root = FileManager.default.temporaryDirectory
             .appendingPathComponent(UUID().uuidString, isDirectory: true)
@@ -383,6 +418,97 @@ final class AppleMusicCacheLyricsProviderTests: XCTestCase {
         ).lyrics(for: track)
 
         XCTAssertEqual(document.lines.first?.text, "繁体歌词")
+    }
+
+
+    func testASCIIpunctuationAndCaseStillMatch() throws {
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent(UUID().uuidString, isDirectory: true)
+        let dataDirectory = root.appendingPathComponent("fsCachedData", isDirectory: true)
+        try FileManager.default.createDirectory(at: dataDirectory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let response = try cachedResponse(
+            title: "Test Song!",
+            artist: "TEST ARTIST",
+            localizations: ttmlLine("ASCII lyric", begin: 1, end: 2)
+        )
+        try response.write(to: dataDirectory.appendingPathComponent(UUID().uuidString))
+
+        let track = TrackInfo(
+            title: "test song",
+            artist: "Test Artist",
+            album: "Test Album",
+            duration: 180,
+            position: 1.5,
+            state: .playing
+        )
+        let document = AppleMusicCacheLyricsProvider(cacheDirectory: root).lyrics(for: track)
+        XCTAssertEqual(document.lines.first?.text, "ASCII lyric")
+    }
+
+    func testMissIsMemoizedUntilCacheDirectoryChanges() throws {
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent(UUID().uuidString, isDirectory: true)
+        let dataDirectory = root.appendingPathComponent("fsCachedData", isDirectory: true)
+        try FileManager.default.createDirectory(at: dataDirectory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let fileURL = dataDirectory.appendingPathComponent(UUID().uuidString)
+        try Data("not a matching response".utf8).write(to: fileURL)
+
+        let provider = AppleMusicCacheLyricsProvider(cacheDirectory: root)
+        let track = TrackInfo(
+            title: "Memo Song",
+            artist: "Memo Artist",
+            album: "Test Album",
+            duration: 180,
+            position: 1.5,
+            state: .playing
+        )
+        XCTAssertTrue(provider.lyrics(for: track).lines.isEmpty)
+
+        // Rewriting a file in place does not change the directory's
+        // modification date, so the memoized miss still applies.
+        let response = try cachedResponse(
+            title: "Memo Song",
+            artist: "Memo Artist",
+            localizations: ttmlLine("Memo lyric", begin: 1, end: 2)
+        )
+        try response.write(to: fileURL)
+        XCTAssertTrue(provider.lyrics(for: track).lines.isEmpty)
+
+        // A new cache file changes the directory and forces a rescan.
+        try Data().write(to: dataDirectory.appendingPathComponent("dummy"))
+        XCTAssertEqual(provider.lyrics(for: track).lines.first?.text, "Memo lyric")
+    }
+
+    func testCancellationStopsCacheScanBeforeReturningMatch() throws {
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent(UUID().uuidString, isDirectory: true)
+        let dataDirectory = root.appendingPathComponent("fsCachedData", isDirectory: true)
+        try FileManager.default.createDirectory(at: dataDirectory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let response = try cachedResponse(
+            title: "Cancelled Song",
+            artist: "Cancelled Artist",
+            localizations: ttmlLine("Cancelled lyric", begin: 1, end: 2)
+        )
+        try response.write(to: dataDirectory.appendingPathComponent(UUID().uuidString))
+
+        let track = TrackInfo(
+            title: "Cancelled Song",
+            artist: "Cancelled Artist",
+            album: "Test Album",
+            duration: 180,
+            position: 1.5,
+            state: .playing
+        )
+        let document = AppleMusicCacheLyricsProvider(cacheDirectory: root)
+            .lyrics(for: track, shouldCancel: { true })
+
+        XCTAssertTrue(document.lines.isEmpty)
     }
 
     private func cachedResponse(

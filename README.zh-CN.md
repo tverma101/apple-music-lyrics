@@ -3,7 +3,7 @@
 [English](README.md) | [简体中文](README.zh-CN.md)
 
 一款非官方的 macOS 菜单栏应用，用于显示 Music.app 当前歌曲的同步歌词。
-应用只读取 Apple Music 已有的本地缓存，不会请求第三方歌词服务。
+应用优先读取 Apple Music 已有的本地缓存；可选的 LRCLIB 备用查询默认关闭。
 
 ## 演示
 
@@ -17,8 +17,8 @@ https://github.com/user-attachments/assets/0540ded7-f40e-46ad-a44f-2382c24b169a
 
 - 原生 AppKit 菜单栏应用，不显示 Dock 图标
 - 使用 Apple Music TTML 实现词级卡拉 OK 高亮
-- 在播放位置采样之间，以 60 fps 平滑更新状态栏歌词
-- 根据 MacBook 和刘海屏自动调整状态栏宽度
+- 可选 Core Animation 状态栏逐字高亮动画
+- 可调整状态栏宽度，并选择暂停时是否继续显示歌词
 - 长歌词在状态项内部滚动，不会持续挤占其他菜单栏图标
 - 始终置顶的浮动歌词面板，支持歌词换行动画
 - 浮窗支持沉浸和紧凑桌面两种显示模式
@@ -27,11 +27,12 @@ https://github.com/user-attachments/assets/0540ded7-f40e-46ad-a44f-2382c24b169a
 - 可手动滚动浏览歌词，停止后按行吸附，并自动恢复播放跟随
 - 按显示器记忆窗口位置，可配置空间策略，并适配 macOS 26 Liquid Glass
 - 全局快捷键：`Control-Option-L` 显示/隐藏，`Control-Option-K` 锁定/解锁
-- 在状态项菜单中预览当前歌词附近的内容
+- 全屏播放器支持音量、静音和 AirPlay 控制
+- macOS 13 及更高版本支持登录时打开
 - 将当前歌词导出为 LRC（逐行/逐字）、SRT 或纯文本，可选包含翻译和音译
-- 通过 GitHub Releases 每日自动检查更新，也可从菜单手动检查
+- 通过 GitHub Releases 每日自动检查更新，也可从菜单手动检查。发现新版后可选择「安装并重启」
 - 切换歌曲后自动重新扫描歌词缓存
-- 无第三方依赖、无数据分析、不会提取账户令牌，也不会主动请求歌词
+- 无第三方依赖、无数据分析、不会提取账户令牌；可选 LRCLIB 缺失歌词查询默认关闭
 
 Apple Music 提供带时间信息的 `<span>` 元素，一个 span 可能包含一个或多个
 字符。当 span 包含多个字符时，应用会在其时间范围内插值显示高亮进度；Apple
@@ -60,15 +61,16 @@ Music.app --AppleScript--> 歌曲信息和播放位置
 
 ## 兼容性
 
-- macOS 13 或更高版本
+- macOS 12 或更高版本
 - Music.app
 - Music.app 已缓存歌词响应的 Apple Music Catalog 歌曲
 
-不保证任意导入的本地音乐文件都能使用。只有当 Music.app 同时缓存了与本地歌曲
-匹配的 Apple Catalog `syllable-lyrics` 响应时，才可能显示歌词。macOS 也可能
-随时清理这些缓存。
+本地音乐文件可使用同目录、同名的带时间戳 `.lrc` 文件，例如 `song.mp3` 旁边的
+`song.lrc`。优先使用 `~/Library/Application Support/AppleMusicLyrics/Lyrics/`
+中的 `<歌手> - <歌名>.lrc`。匹配的 Apple 缓存歌词可补充缺失的翻译和音译，
+同时保留本地歌词原文和时间戳。编辑与音乐文件同目录的歌词后，可点击「刷新」。
 
-从源码构建还需要 Swift 5.9 或 Xcode 15 及更高版本。
+从源码构建还需要 Swift 5.9 或 Xcode 15 及更高版本，以及带 Cargo 的稳定版 Rust 工具链。
 
 ## 构建和运行
 
@@ -206,6 +208,8 @@ macOS 版本、缓存候选数量、解析结果、当前歌曲名和歌手等�
 运行确定性的解析器和数据源测试：
 
 ```bash
+cargo test --locked --manifest-path Backend/Cargo.toml --target-dir .build/rust
+./scripts/build-backend.sh
 swift test
 ```
 
@@ -231,7 +235,7 @@ Sources/AppleMusicLyrics/
   KaraokeRenderer.swift                 浮动面板高亮渲染
   MenuBarController.swift               状态项和流畅歌词渲染
   FloatingLyricsWindow.swift            浮动歌词面板
-  LyricsService.swift                   仅使用 Apple 数据的歌词服务
+  LyricsService.swift                   歌词来源选择和翻译
   Models.swift                          公共数据模型
   AppPreferences.swift                  UserDefaults 设置
   DiagnosticLogger.swift               有大小上限的本地诊断日志

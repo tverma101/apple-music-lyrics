@@ -5,6 +5,7 @@ ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$ROOT"
 
 echo "→ Building AppleMusicLyrics…"
+"$ROOT/scripts/build-backend.sh"
 swift build -c release
 
 BIN="$ROOT/.build/release/AppleMusicLyrics"

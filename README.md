@@ -4,7 +4,7 @@
 
 An unofficial macOS menu bar app that displays synchronized lyrics for the
 current track in Music.app. It reads Apple Music's existing on-disk cache and
-does not contact a third-party lyrics service.
+can optionally look up missing lyrics on LRCLIB.
 
 ## Demo
 
@@ -19,9 +19,10 @@ https://github.com/user-attachments/assets/0540ded7-f40e-46ad-a44f-2382c24b169a
 
 - Native AppKit menu bar app with no Dock icon
 - Word-timed karaoke highlighting from Apple Music TTML
-- Smooth 60 fps status bar highlighting between playback samples
-- Adaptive status bar width for MacBooks and notched displays
-- Long lines scroll inside the status item instead of hiding other menu bar icons
+- English fallback translations generated on-device when Apple has no translation
+- Toggle menu-bar lyrics and karaoke highlighting directly in the popover
+- Karaoke highlighting uses original word timing when available and estimates word timing from synced lyric lines otherwise
+- Adjustable menu-bar width fits full lines when readable and scrolls longer lines. Open the popover for the full lyric, including unsynced text.
 - Always-on-top floating lyrics panel with animated line changes
 - Immersive and compact desktop floating-lyrics modes
 - Hover controls with window locking, click-through, and Option-key temporary interaction
@@ -29,11 +30,12 @@ https://github.com/user-attachments/assets/0540ded7-f40e-46ad-a44f-2382c24b169a
 - Scroll through lyrics manually; the view snaps to a line and resumes playback follow automatically
 - Per-display window positions, configurable Space behavior, and native macOS 26 glass
 - Global shortcuts: `Control-Option-L` to show/hide and `Control-Option-K` to lock/unlock
-- Nearby-line preview in the status item menu
+- Full-screen player with volume, mute, and AirPlay controls
+- Open at Login on macOS 13 and later
 - Export the current lyrics as LRC (line- or word-timed), SRT, or plain text, optionally with translations and transliterations
-- Automatic daily update checks through GitHub Releases, plus a manual check
+- Automatic daily and manual update checks through GitHub Releases, with an Install and Relaunch option
 - Automatic cache rescanning after track changes
-- No third-party packages, analytics, account-token extraction, or lyrics requests
+- No third-party packages, analytics, or account-token extraction; optional LRCLIB fallback lookups are off by default
 
 Apple Music supplies timed `<span>` elements that may contain one or more
 characters. Highlighting inside a multi-character span is interpolated by this
@@ -45,6 +47,9 @@ app; Apple does not necessarily provide a separate timestamp for every character
 Music.app --AppleScript--> track metadata and playback position
     |
     +--local CFNetwork cache--> Apple catalog JSON + word-timed TTML
+                                      |
+                                      v
+                         English fallback if Apple translation is missing
                                       |
                                       v
                          status bar and floating lyrics
@@ -63,15 +68,22 @@ back to scanning recent cache files.
 
 ## Compatibility
 
-- macOS 13 or later
+- macOS 12 or later
 - Music.app
 - Apple Music catalog tracks whose lyrics response has been cached by Music.app
 
-Arbitrary imported local files are not guaranteed to work. A local track only
-works when Music.app has also cached a matching Apple catalog `syllable-lyrics`
-response. Cache entries may be evicted by macOS at any time.
+For a local audio track, put a timed `.lrc` file next to the audio with the same
+basename, such as `song.lrc` beside `song.mp3`. An LRC named
+`<Artist> - <Title>.lrc` in
+`~/Library/Application Support/AppleMusicLyrics/Lyrics/` takes precedence.
+Matching cached Apple lyrics can fill missing translations and pronunciation
+without changing your lyric text or timestamps. Use **Refresh** after editing an
+LRC next to an audio file.
 
-Building from source additionally requires Swift 5.9 or Xcode 15 or later.
+Building from source requires Swift 5.9 or Xcode 15 or later and a stable Rust toolchain with Cargo.
+The app links the Rust lyrics backend into the main executable. The backend handles Apple Music
+cache reads, lyrics parsing, matching, and export. Music.app automation and the macOS
+translation framework are integrated through Swift.
 
 ## Build And Run
 
@@ -219,6 +231,8 @@ before sharing and may remove any metadata they do not want to disclose.
 Run deterministic parser and provider tests:
 
 ```bash
+cargo test --locked --manifest-path Backend/Cargo.toml --target-dir .build/rust
+./scripts/build-backend.sh
 swift test
 ```
 
@@ -235,22 +249,24 @@ No copyrighted lyrics are stored in the test fixtures.
 ## Project Layout
 
 ```text
+Backend/                                Rust lyrics backend
 Sources/AppleMusicLyrics/
   AppMain.swift                         App entry point
   AppDelegate.swift                     Polling and application state
   NowPlayingService.swift               Music.app AppleScript integration
   AppleMusicCacheLyricsProvider.swift   Cache index and track matching
-  AppleTTMLParser.swift                 TTML line and word timing parser
+  RustLyricsBackend.swift              Swift bindings for the Rust lyrics backend
+  OnDeviceLyricsTranslator.swift        English translation fallback
   KaraokeRenderer.swift                 Floating-panel highlighting
   MenuBarController.swift               Status item and smooth title renderer
   FloatingLyricsWindow.swift            Floating lyrics panel
-  LyricsService.swift                   Apple-only lyrics service
+  LyricsService.swift                   Lyrics source selection and translation
   Models.swift                          Shared data models
   AppPreferences.swift                  UserDefaults preferences
   DiagnosticLogger.swift               Bounded local troubleshooting log
   AppleScriptRunner.swift               AppleScript execution helper
 
-Tests/AppleMusicLyricsTests/             Unit and opt-in integration tests
+Tests/AppleMusicLyricsTests/             Unit, translation, and opt-in integration tests
 Resources/AppIcon.png                    App icon source image
 Resources/AppIcon.icns                   macOS application bundle icon
 scripts/run.sh                           Release build and direct launch
@@ -267,6 +283,24 @@ scripts/create-release-artifacts.sh      Universal ZIP and DMG creation
 - A cache miss is not automatically fetched by this app; it only rescans locally.
 - Status bar items cannot use the application-menu area to the left of a MacBook notch.
 - The app bundle is ad-hoc signed for local use, not notarized for distribution.
+
+## Optional LRCLIB fallback
+
+Enable **Search LRCLIB for Missing Lyrics** under Settings → Menu Bar to look up
+lyrics when a user LRC file and Apple Music’s local cache have no match. The
+setting is off by default. Requests send the track title and artist to
+`lrclib.net`. Exact lookups also send the album and duration. When Apple
+Music’s lyrics become available, the app switches to them automatically.
+
+## English translations
+
+When Apple Music's cached lyrics do not include an English translation, the
+overlay detects the lyric language and uses Apple's Translation framework with
+an installed language pair. The original Apple lyric text and TTML timestamps
+remain unchanged; translated text appears beneath each timed line. Lyrics are
+not sent to a third-party translation service. Translation requires macOS 26 or
+later and an installed source-to-English language pair. Apple-provided
+translations take precedence.
 
 ## Contributing
 

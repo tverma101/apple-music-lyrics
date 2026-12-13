@@ -1,23 +1,21 @@
 import AppKit
-import CoreVideo
 import QuartzCore
+import SwiftUI
 
 /// Floating Apple Music-style lyrics panel with a custom, continuously animated canvas.
+@MainActor
 final class FloatingLyricsController: NSObject, NSWindowDelegate {
     private let panel: NSPanel
-    private let titleLabel = NSTextField(labelWithString: "No track")
-    private let subtitleLabel = NSTextField(labelWithString: "")
-    private let headerLabels = NSStackView()
+    private let state: AppUIState
     private let canvas = LyricsCanvasView()
-    private let toolbar = NSVisualEffectView()
-    private let lockButton = NSButton()
-    private let clickThroughButton = NSButton()
-    private let modeButton = NSButton()
-    private let settingsButton = NSButton()
-    private let closeButton = NSButton()
     private let backdropView = NSVisualEffectView()
     private let contrastOverlay = PassthroughView()
     private weak var glassBackdropView: NSView?
+    private var ambientBackdropHost: NSHostingView<FloatingAmbientBackdropView>!
+    private var headerHost: NSHostingView<FloatingHeaderOverlayView>!
+    private var statusOverlayHost: NSHostingView<FloatingStatusOverlayView>!
+    private var progressBarHost: NSHostingView<FloatingProgressBarView>!
+    private var isHovering = false
     private var frameSaveWorkItem: DispatchWorkItem?
     private var moveEndWorkItem: DispatchWorkItem?
     private var localModifierMonitor: Any?
@@ -31,7 +29,8 @@ final class FloatingLyricsController: NSObject, NSWindowDelegate {
 
     var isVisible: Bool { panel.isVisible }
 
-    override init() {
+    init(state: AppUIState) {
+        self.state = state
         panel = NSPanel(
             contentRect: NSRect(x: 0, y: 0, width: 460, height: 380),
             styleMask: [.titled, .closable, .resizable, .fullSizeContentView, .nonactivatingPanel, .utilityWindow],
@@ -43,7 +42,6 @@ final class FloatingLyricsController: NSObject, NSWindowDelegate {
         configureContent()
         restoreFrame()
         applyPreferences(animated: false)
-        installModifierMonitors()
     }
 
     deinit {
@@ -52,10 +50,11 @@ final class FloatingLyricsController: NSObject, NSWindowDelegate {
     }
 
     private func configurePanel() {
-        panel.title = "Lyrics"
+        panel.title = "歌词"
         panel.titleVisibility = .hidden
         panel.titlebarAppearsTransparent = true
         panel.isFloatingPanel = true
+        panel.becomesKeyOnlyIfNeeded = true
         panel.level = .floating
         panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .stationary]
         panel.isMovableByWindowBackground = true
@@ -77,7 +76,7 @@ final class FloatingLyricsController: NSObject, NSWindowDelegate {
         let effect = HoverTrackingView(frame: panel.contentView?.bounds ?? .zero)
         effect.autoresizingMask = [.width, .height]
         effect.wantsLayer = true
-        effect.layer?.cornerRadius = 10
+        effect.layer?.cornerRadius = 14
         effect.layer?.masksToBounds = true
 
         backdropView.frame = effect.bounds
@@ -89,92 +88,50 @@ final class FloatingLyricsController: NSObject, NSWindowDelegate {
         if #available(macOS 26.0, *) {
             let glass = NSGlassEffectView(frame: effect.bounds)
             glass.autoresizingMask = [.width, .height]
-            glass.cornerRadius = 10
+            glass.cornerRadius = 14
             glass.style = .regular
             effect.addSubview(glass)
             glassBackdropView = glass
         }
 #endif
 
+        ambientBackdropHost = NSHostingView(rootView: FloatingAmbientBackdropView(state: state))
+        ambientBackdropHost.frame = effect.bounds
+        ambientBackdropHost.autoresizingMask = [.width, .height]
+        effect.addSubview(ambientBackdropHost)
+
         contrastOverlay.frame = effect.bounds
         contrastOverlay.autoresizingMask = [.width, .height]
         contrastOverlay.wantsLayer = true
         effect.addSubview(contrastOverlay)
 
-        titleLabel.font = .systemFont(ofSize: 13, weight: .semibold)
-        titleLabel.textColor = NSColor.labelColor.withAlphaComponent(0.88)
-        titleLabel.lineBreakMode = .byTruncatingTail
-        titleLabel.translatesAutoresizingMaskIntoConstraints = false
-
-        subtitleLabel.font = .systemFont(ofSize: 11, weight: .regular)
-        subtitleLabel.textColor = NSColor.secondaryLabelColor.withAlphaComponent(0.72)
-        subtitleLabel.lineBreakMode = .byTruncatingTail
-        subtitleLabel.translatesAutoresizingMaskIntoConstraints = false
-
-        headerLabels.addArrangedSubview(titleLabel)
-        headerLabels.addArrangedSubview(subtitleLabel)
-        headerLabels.orientation = .vertical
-        headerLabels.alignment = .leading
-        headerLabels.spacing = 1
-        headerLabels.translatesAutoresizingMaskIntoConstraints = false
-
         canvas.translatesAutoresizingMaskIntoConstraints = false
         canvas.onSeek = { [weak self] position in self?.onSeek?(position) }
-        toolbar.translatesAutoresizingMaskIntoConstraints = false
-        toolbar.material = .hudWindow
-        toolbar.blendingMode = .withinWindow
-        toolbar.state = .active
-        toolbar.wantsLayer = true
-        toolbar.layer?.cornerRadius = 8
-        toolbar.layer?.masksToBounds = true
 
-        let controls = NSStackView(views: [
-            lockButton, clickThroughButton, modeButton, settingsButton, closeButton
-        ])
-        controls.orientation = .horizontal
-        controls.alignment = .centerY
-        controls.spacing = 2
-        controls.edgeInsets = NSEdgeInsets(top: 3, left: 4, bottom: 3, right: 4)
-        controls.translatesAutoresizingMaskIntoConstraints = false
-        toolbar.addSubview(controls)
+        headerHost = NSHostingView(rootView: makeHeaderView(hovering: false))
+        headerHost.translatesAutoresizingMaskIntoConstraints = false
 
-        configureToolbarButton(
-            lockButton,
-            symbol: "lock.open",
-            toolTip: "Lock floating lyrics",
-            action: #selector(handleToggleLocked(_:))
-        )
-        configureToolbarButton(
-            clickThroughButton,
-            symbol: "cursorarrow.rays",
-            toolTip: "Let clicks pass through",
-            action: #selector(handleToggleClickThrough(_:))
-        )
-        configureToolbarButton(
-            modeButton,
-            symbol: "rectangle.compress.vertical",
-            toolTip: "Switch display mode",
-            action: #selector(toggleMode)
-        )
-        configureToolbarButton(
-            settingsButton,
-            symbol: "slider.horizontal.3",
-            toolTip: "Floating lyrics settings",
-            action: #selector(showSettings)
-        )
-        configureToolbarButton(
-            closeButton,
-            symbol: "xmark",
-            toolTip: "Hide floating lyrics",
-            action: #selector(hideFromToolbar)
-        )
+        statusOverlayHost = NSHostingView(rootView: FloatingStatusOverlayView(state: state))
+        statusOverlayHost.translatesAutoresizingMaskIntoConstraints = false
 
-        effect.addSubview(headerLabels)
+        progressBarHost = NSHostingView(rootView: FloatingProgressBarView(state: state, isHovering: false))
+        progressBarHost.translatesAutoresizingMaskIntoConstraints = false
+
+        if #available(macOS 13.0, *) {
+            ambientBackdropHost.sizingOptions = []
+            headerHost.sizingOptions = []
+            statusOverlayHost.sizingOptions = []
+            progressBarHost.sizingOptions = []
+        }
+
         effect.addSubview(canvas)
-        effect.addSubview(toolbar)
+        effect.addSubview(statusOverlayHost)
+        effect.addSubview(headerHost)
+        effect.addSubview(progressBarHost)
         panel.contentView = effect
+
         effect.onHoverChanged = { [weak self] hovering in
-            self?.setToolbarVisible(hovering)
+            self?.setHovering(hovering)
             self?.canvas.setPointerInside(hovering)
         }
         effect.onDoubleClickTop = { [weak self] in
@@ -182,47 +139,49 @@ final class FloatingLyricsController: NSObject, NSWindowDelegate {
         }
 
         NSLayoutConstraint.activate([
-            headerLabels.topAnchor.constraint(equalTo: effect.topAnchor, constant: 14),
-            headerLabels.leadingAnchor.constraint(equalTo: effect.leadingAnchor, constant: 18),
-            headerLabels.trailingAnchor.constraint(lessThanOrEqualTo: toolbar.leadingAnchor, constant: -10),
+            headerHost.topAnchor.constraint(equalTo: effect.topAnchor),
+            headerHost.leadingAnchor.constraint(equalTo: effect.leadingAnchor),
+            headerHost.trailingAnchor.constraint(equalTo: effect.trailingAnchor),
+            headerHost.heightAnchor.constraint(equalToConstant: 46),
 
-            canvas.topAnchor.constraint(equalTo: headerLabels.bottomAnchor, constant: 8),
+            canvas.topAnchor.constraint(equalTo: headerHost.bottomAnchor, constant: 2),
             canvas.leadingAnchor.constraint(equalTo: effect.leadingAnchor),
             canvas.trailingAnchor.constraint(equalTo: effect.trailingAnchor),
-            canvas.bottomAnchor.constraint(equalTo: effect.bottomAnchor, constant: -6),
-            toolbar.centerYAnchor.constraint(equalTo: headerLabels.centerYAnchor),
-            toolbar.trailingAnchor.constraint(equalTo: effect.trailingAnchor, constant: -8),
-            controls.topAnchor.constraint(equalTo: toolbar.topAnchor),
-            controls.leadingAnchor.constraint(equalTo: toolbar.leadingAnchor),
-            controls.trailingAnchor.constraint(equalTo: toolbar.trailingAnchor),
-            controls.bottomAnchor.constraint(equalTo: toolbar.bottomAnchor)
+            canvas.bottomAnchor.constraint(equalTo: effect.bottomAnchor, constant: -14),
+
+            statusOverlayHost.topAnchor.constraint(equalTo: canvas.topAnchor),
+            statusOverlayHost.leadingAnchor.constraint(equalTo: canvas.leadingAnchor),
+            statusOverlayHost.trailingAnchor.constraint(equalTo: canvas.trailingAnchor),
+            statusOverlayHost.bottomAnchor.constraint(equalTo: canvas.bottomAnchor),
+
+            progressBarHost.leadingAnchor.constraint(equalTo: effect.leadingAnchor),
+            progressBarHost.trailingAnchor.constraint(equalTo: effect.trailingAnchor),
+            progressBarHost.bottomAnchor.constraint(equalTo: effect.bottomAnchor)
         ])
-        toolbar.alphaValue = 0
-        toolbar.isHidden = true
     }
 
-    private func configureToolbarButton(
-        _ button: NSButton,
-        symbol: String,
-        toolTip: String,
-        action: Selector
-    ) {
-        button.image = NSImage(systemSymbolName: symbol, accessibilityDescription: toolTip)
-        button.imagePosition = .imageOnly
-        button.bezelStyle = .accessoryBarAction
-        button.isBordered = false
-        button.toolTip = toolTip
-        button.target = self
-        button.action = action
-        button.translatesAutoresizingMaskIntoConstraints = false
-        NSLayoutConstraint.activate([
-            button.widthAnchor.constraint(equalToConstant: 28),
-            button.heightAnchor.constraint(equalToConstant: 28)
-        ])
+    private func makeHeaderView(hovering: Bool) -> FloatingHeaderOverlayView {
+        FloatingHeaderOverlayView(
+            state: state,
+            isHovering: hovering,
+            onToggleLocked: { [weak self] in self?.toggleLocked() },
+            onToggleClickThrough: { [weak self] in self?.toggleClickThrough() },
+            onToggleMode: { [weak self] in self?.toggleMode() },
+            onHide: { [weak self] in self?.hide() }
+        )
+    }
+
+    private func setHovering(_ hovering: Bool) {
+        let effectiveHover = hovering && !panel.ignoresMouseEvents
+        guard isHovering != effectiveHover else { return }
+        isHovering = effectiveHover
+        headerHost.rootView = makeHeaderView(hovering: effectiveHover)
+        progressBarHost.rootView = FloatingProgressBarView(state: state, isHovering: effectiveHover)
     }
 
     func show() {
         panel.orderFrontRegardless()
+        applyTemporaryOptionInteraction(NSEvent.modifierFlags.contains(.option))
         canvas.setWindowVisible(true)
         onVisibilityChanged?(true)
         saveFrame()
@@ -231,6 +190,7 @@ final class FloatingLyricsController: NSObject, NSWindowDelegate {
     func hide() {
         canvas.setWindowVisible(false)
         panel.orderOut(nil)
+        setHovering(false)
         onVisibilityChanged?(false)
         saveFrame()
     }
@@ -239,12 +199,17 @@ final class FloatingLyricsController: NSObject, NSWindowDelegate {
         isVisible ? hide() : show()
     }
 
+    func reloadLyricsStyle() {
+        canvas.reloadLyricsStyle()
+    }
+
     func setVisible(_ visible: Bool) {
         visible ? show() : hide()
     }
 
     func toggleLocked() {
         AppPreferences.floatingLyricsLocked.toggle()
+        state.floatingLocked = AppPreferences.floatingLyricsLocked
         applyInteractionPreferences()
         applyAppearancePreferences()
         notifyInteractionChanged()
@@ -252,10 +217,11 @@ final class FloatingLyricsController: NSObject, NSWindowDelegate {
 
     func toggleClickThrough() {
         AppPreferences.floatingLyricsClickThrough.toggle()
+        state.floatingClickThrough = AppPreferences.floatingLyricsClickThrough
         applyInteractionPreferences()
         notifyInteractionChanged()
         if AppPreferences.floatingLyricsClickThrough {
-            setToolbarVisible(false)
+            setHovering(false)
         }
     }
 
@@ -264,10 +230,7 @@ final class FloatingLyricsController: NSObject, NSWindowDelegate {
         applyAppearancePreferences()
         applySpacePreferences()
         applyMode(AppPreferences.floatingLyricsMode, animated: animated)
-        canvas.setSupplementaryLyrics(
-            showTranslation: AppPreferences.floatingLyricsShowTranslation,
-            showTransliteration: AppPreferences.floatingLyricsShowTransliteration
-        )
+        applySupplementaryPreferences()
     }
 
     private func applyInteractionPreferences(optionHeld: Bool = false) {
@@ -281,26 +244,16 @@ final class FloatingLyricsController: NSObject, NSWindowDelegate {
         }
         panel.ignoresMouseEvents = (locked || clickThrough) && !optionHeld
         panel.hasShadow = !locked
-        headerLabels.isHidden = locked
         if locked && !optionHeld {
-            setToolbarVisible(false)
+            setHovering(false)
         }
-        lockButton.image = NSImage(
-            systemSymbolName: locked ? "lock.fill" : "lock.open",
-            accessibilityDescription: locked ? "Unlock floating lyrics" : "Lock floating lyrics"
-        )
-        lockButton.toolTip = locked ? "Unlock floating lyrics" : "Lock floating lyrics"
-        clickThroughButton.image = NSImage(
-            systemSymbolName: clickThrough ? "cursorarrow.slash" : "cursorarrow.rays",
-            accessibilityDescription: clickThrough ? "Disable click-through" : "Let clicks pass through"
-        )
-        clickThroughButton.contentTintColor = clickThrough ? .controlAccentColor : nil
+        updateModifierMonitors()
     }
 
-    private func applyAppearancePreferences() {
+    func applyAppearancePreferences() {
         let locked = AppPreferences.floatingLyricsLocked
         let blurStrength = AppPreferences.floatingLyricsBlurStrength
-        backdropView.material = AppPreferences.floatingLyricsBlurStrength.material
+        backdropView.material = blurStrength.material
         backdropView.alphaValue = CGFloat(AppPreferences.floatingLyricsOpacity)
         backdropView.isHidden = locked
         let overlayAlpha: CGFloat
@@ -331,7 +284,7 @@ final class FloatingLyricsController: NSObject, NSWindowDelegate {
 #endif
     }
 
-    private func applySpacePreferences() {
+    func applySpacePreferences() {
         var behavior: NSWindow.CollectionBehavior = []
         switch AppPreferences.floatingLyricsSpaceBehavior {
         case .currentDesktop:
@@ -345,15 +298,16 @@ final class FloatingLyricsController: NSObject, NSWindowDelegate {
         panel.collectionBehavior = behavior
     }
 
-    private func applyMode(_ mode: FloatingLyricsMode, animated: Bool) {
+    func applySupplementaryPreferences() {
+        canvas.setSupplementaryLyrics(
+            showTranslation: AppPreferences.floatingLyricsShowTranslation,
+            showTransliteration: AppPreferences.floatingLyricsShowTransliteration
+        )
+    }
+
+    func applyMode(_ mode: FloatingLyricsMode, animated: Bool) {
         let previousMode = canvas.displayMode
         canvas.setDisplayMode(mode)
-        modeButton.image = NSImage(
-            systemSymbolName: mode == .immersive
-                ? "rectangle.compress.vertical"
-                : "rectangle.expand.vertical",
-            accessibilityDescription: "Switch display mode"
-        )
 
         var frame = panel.frame
         if mode == .desktop {
@@ -381,7 +335,27 @@ final class FloatingLyricsController: NSObject, NSWindowDelegate {
         saveFrame()
     }
 
+    /// The monitors only do work while locked or click-through (temporary
+    /// Option interaction). A global monitor otherwise wakes the app on
+    /// every modifier change system-wide, all day.
+    private func updateModifierMonitors() {
+        let needed = AppPreferences.floatingLyricsLocked || AppPreferences.floatingLyricsClickThrough
+        if needed {
+            installModifierMonitors()
+        } else {
+            if let monitor = localModifierMonitor {
+                NSEvent.removeMonitor(monitor)
+                localModifierMonitor = nil
+            }
+            if let monitor = globalModifierMonitor {
+                NSEvent.removeMonitor(monitor)
+                globalModifierMonitor = nil
+            }
+        }
+    }
+
     private func installModifierMonitors() {
+        guard localModifierMonitor == nil else { return }
         localModifierMonitor = NSEvent.addLocalMonitorForEvents(matching: .flagsChanged) {
             [weak self] event in
             self?.applyTemporaryOptionInteraction(event.modifierFlags.contains(.option))
@@ -396,48 +370,18 @@ final class FloatingLyricsController: NSObject, NSWindowDelegate {
     }
 
     private func applyTemporaryOptionInteraction(_ optionHeld: Bool) {
-        guard AppPreferences.floatingLyricsLocked
+        guard isVisible,
+              AppPreferences.floatingLyricsLocked
                 || AppPreferences.floatingLyricsClickThrough else { return }
         applyInteractionPreferences(optionHeld: optionHeld)
-        if optionHeld {
-            panel.orderFrontRegardless()
-            setToolbarVisible(true)
-        } else {
-            setToolbarVisible(false)
-        }
+        setHovering(optionHeld)
     }
 
-    private func setToolbarVisible(_ visible: Bool) {
-        guard !visible || !panel.ignoresMouseEvents else { return }
-        if visible { toolbar.isHidden = false }
-        NSAnimationContext.runAnimationGroup { context in
-            context.duration = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion ? 0 : 0.16
-            toolbar.animator().alphaValue = visible ? 1 : 0
-        } completionHandler: { [weak self] in
-            if !visible, self?.toolbar.alphaValue == 0 {
-                self?.toolbar.isHidden = true
-            }
-        }
-    }
-
-    @objc private func handleToggleLocked(_ sender: Any?) {
-        toggleLocked()
-    }
-
-    @objc private func handleToggleClickThrough(_ sender: Any?) {
-        toggleClickThrough()
-    }
-
-    @objc private func toggleMode(_ sender: Any?) {
+    private func toggleMode() {
         let mode: FloatingLyricsMode = AppPreferences.floatingLyricsMode == .immersive
             ? .desktop
             : .immersive
-        AppPreferences.floatingLyricsMode = mode
-        applyMode(mode, animated: true)
-    }
-
-    @objc private func hideFromToolbar(_ sender: Any?) {
-        hide()
+        state.setFloatingMode(mode)
     }
 
     private func toggleZoomedFrame() {
@@ -461,127 +405,6 @@ final class FloatingLyricsController: NSObject, NSWindowDelegate {
         )
     }
 
-    @objc private func showSettings(_ sender: NSButton) {
-        let menu = settingsMenu()
-        menu.popUp(
-            positioning: nil,
-            at: NSPoint(x: sender.bounds.maxX, y: sender.bounds.minY),
-            in: sender
-        )
-    }
-
-    private func settingsMenu() -> NSMenu {
-        let menu = NSMenu(title: "Floating Lyrics Settings")
-
-        let appearance = NSMenuItem(title: "Appearance", action: nil, keyEquivalent: "")
-        let appearanceMenu = NSMenu(title: "Appearance")
-        for strength in FloatingLyricsBlurStrength.allCases {
-            let item = NSMenuItem(
-                title: "Blur: \(strength.title)",
-                action: #selector(selectBlurStrength(_:)),
-                keyEquivalent: ""
-            )
-            item.target = self
-            item.representedObject = strength.rawValue
-            item.state = AppPreferences.floatingLyricsBlurStrength == strength ? .on : .off
-            appearanceMenu.addItem(item)
-        }
-        appearanceMenu.addItem(.separator())
-        let opacityItem = NSMenuItem()
-        let opacityControl = OpacityMenuControl(value: AppPreferences.floatingLyricsOpacity)
-        opacityControl.slider.target = self
-        opacityControl.slider.action = #selector(changeOpacity(_:))
-        opacityItem.view = opacityControl
-        appearanceMenu.addItem(opacityItem)
-        appearance.submenu = appearanceMenu
-        menu.addItem(appearance)
-
-        let spaces = NSMenuItem(title: "Desktop & Full Screen", action: nil, keyEquivalent: "")
-        let spacesMenu = NSMenu(title: "Desktop & Full Screen")
-        for behavior in FloatingLyricsSpaceBehavior.allCases {
-            let item = NSMenuItem(
-                title: behavior.title,
-                action: #selector(selectSpaceBehavior(_:)),
-                keyEquivalent: ""
-            )
-            item.target = self
-            item.representedObject = behavior.rawValue
-            item.state = AppPreferences.floatingLyricsSpaceBehavior == behavior ? .on : .off
-            spacesMenu.addItem(item)
-        }
-        let fullScreen = NSMenuItem(
-            title: "Show Above Full-Screen Apps",
-            action: #selector(toggleFullScreenVisibility(_:)),
-            keyEquivalent: ""
-        )
-        fullScreen.target = self
-        fullScreen.state = AppPreferences.floatingLyricsShowOverFullScreen ? .on : .off
-        spacesMenu.addItem(.separator())
-        spacesMenu.addItem(fullScreen)
-        spaces.submenu = spacesMenu
-        menu.addItem(spaces)
-
-        menu.addItem(.separator())
-        menu.addItem(toggleItem(
-            title: "Show Translation",
-            enabled: AppPreferences.floatingLyricsShowTranslation,
-            action: #selector(toggleTranslation(_:))
-        ))
-        menu.addItem(toggleItem(
-            title: "Show Transliteration",
-            enabled: AppPreferences.floatingLyricsShowTransliteration,
-            action: #selector(toggleTransliteration(_:))
-        ))
-        return menu
-    }
-
-    private func toggleItem(title: String, enabled: Bool, action: Selector) -> NSMenuItem {
-        let item = NSMenuItem(title: title, action: action, keyEquivalent: "")
-        item.target = self
-        item.state = enabled ? .on : .off
-        return item
-    }
-
-    @objc private func selectBlurStrength(_ sender: NSMenuItem) {
-        guard let rawValue = sender.representedObject as? String,
-              let strength = FloatingLyricsBlurStrength(rawValue: rawValue) else { return }
-        AppPreferences.floatingLyricsBlurStrength = strength
-        applyAppearancePreferences()
-    }
-
-    @objc private func changeOpacity(_ sender: NSSlider) {
-        AppPreferences.floatingLyricsOpacity = sender.doubleValue
-        applyAppearancePreferences()
-    }
-
-    @objc private func selectSpaceBehavior(_ sender: NSMenuItem) {
-        guard let rawValue = sender.representedObject as? String,
-              let behavior = FloatingLyricsSpaceBehavior(rawValue: rawValue) else { return }
-        AppPreferences.floatingLyricsSpaceBehavior = behavior
-        applySpacePreferences()
-    }
-
-    @objc private func toggleFullScreenVisibility(_ sender: NSMenuItem) {
-        AppPreferences.floatingLyricsShowOverFullScreen.toggle()
-        applySpacePreferences()
-    }
-
-    @objc private func toggleTranslation(_ sender: NSMenuItem) {
-        AppPreferences.floatingLyricsShowTranslation.toggle()
-        canvas.setSupplementaryLyrics(
-            showTranslation: AppPreferences.floatingLyricsShowTranslation,
-            showTransliteration: AppPreferences.floatingLyricsShowTransliteration
-        )
-    }
-
-    @objc private func toggleTransliteration(_ sender: NSMenuItem) {
-        AppPreferences.floatingLyricsShowTransliteration.toggle()
-        canvas.setSupplementaryLyrics(
-            showTranslation: AppPreferences.floatingLyricsShowTranslation,
-            showTransliteration: AppPreferences.floatingLyricsShowTransliteration
-        )
-    }
-
     private func notifyInteractionChanged() {
         onInteractionChanged?(
             AppPreferences.floatingLyricsLocked,
@@ -591,64 +414,43 @@ final class FloatingLyricsController: NSObject, NSWindowDelegate {
 
     func apply(status: AppStatus) {
         switch status {
-        case .idle:
-            updateHeader(title: "No track", subtitle: "")
+        case .idle, .musicNotRunning, .stopped, .loadingLyrics, .noLyrics, .error:
             canvas.clear()
-
-        case .musicNotRunning:
-            updateHeader(title: "Music is not running", subtitle: "Open Music to show lyrics")
-            canvas.showMessage("Waiting for Music")
-
-        case .stopped:
-            updateHeader(title: "Playback stopped", subtitle: "")
-            canvas.showMessage("Playback stopped")
-
-        case .loadingLyrics(let track):
-            updateHeader(title: track.title, subtitle: track.artist)
-            canvas.showMessage("Loading lyrics...")
-
-        case .showing(let track, let lyrics, _):
-            updateHeader(title: track.title, subtitle: headerSubtitle(for: track))
-            if lyrics.isSynced {
-                canvas.setLyrics(lyrics, track: track)
-            } else if let plain = lyrics.plainText {
-                canvas.showPlainText(plain)
+            statusOverlayHost.isHidden = false
+            if case .loadingLyrics(let track) = status {
+                panel.title = track.title
+            } else if case .noLyrics(let track) = status {
+                panel.title = track.title
             } else {
-                canvas.showMessage("No lyrics")
+                panel.title = "歌词"
             }
 
-        case .noLyrics(let track):
-            updateHeader(title: track.title, subtitle: headerSubtitle(for: track))
-            canvas.showMessage("No lyrics in Music cache")
-
-        case .error(let message):
-            updateHeader(title: "Unable to show lyrics", subtitle: "")
-            canvas.showMessage(message)
+        case .showing(let track, let lyrics, _):
+            panel.title = track.title
+            if lyrics.isSynced {
+                statusOverlayHost.isHidden = true
+                canvas.setLyrics(lyrics, track: track)
+            } else if let plain = lyrics.plainText, !plain.isEmpty {
+                statusOverlayHost.isHidden = true
+                canvas.showPlainText(plain)
+            } else {
+                canvas.clear()
+                statusOverlayHost.isHidden = false
+            }
         }
     }
 
     /// Lightweight path used for position samples within the same lyrics document.
     func updateHighlight(for track: TrackInfo, lyrics: LyricsDocument) {
         guard lyrics.isSynced else { return }
-        subtitleLabel.stringValue = headerSubtitle(for: track)
         canvas.update(track: track, lyrics: lyrics)
-    }
-
-    private func updateHeader(title: String, subtitle: String) {
-        titleLabel.stringValue = title
-        subtitleLabel.stringValue = subtitle
-        panel.title = title
-    }
-
-    private func headerSubtitle(for track: TrackInfo) -> String {
-        let state = track.state == .paused ? "Paused" : "Playing"
-        return track.artist.isEmpty ? state : "\(track.artist)  ·  \(state)"
     }
 
     private func saveFrame() {
         frameSaveWorkItem?.cancel()
         frameSaveWorkItem = nil
         guard frameBeforeZoom == nil else { return }
+        guard panel.frame.width >= 200, panel.frame.height >= 120 else { return }
         guard let screen = panel.screen ?? NSScreen.main else { return }
         var frames = AppPreferences.floatingLyricsFramesByDisplay
         let id = displayID(for: screen)
@@ -686,7 +488,6 @@ final class FloatingLyricsController: NSObject, NSWindowDelegate {
                 return
             }
         }
-        // Migration from versions that stored one frame for every display.
         if let raw = UserDefaults.standard.string(forKey: "floatingLyrics.frame") {
             let frame = NSRectFromString(raw)
             if frame.width > 100, frame.height > 100 {
@@ -803,37 +604,9 @@ private final class HoverTrackingView: NSView {
     }
 }
 
-private final class OpacityMenuControl: NSView {
-    let slider: NSSlider
-
-    init(value: Double) {
-        slider = NSSlider(value: value, minValue: 0.35, maxValue: 1, target: nil, action: nil)
-        super.init(frame: NSRect(x: 0, y: 0, width: 230, height: 38))
-        let label = NSTextField(labelWithString: "Opacity")
-        label.font = .menuFont(ofSize: 0)
-        label.translatesAutoresizingMaskIntoConstraints = false
-        slider.isContinuous = true
-        slider.translatesAutoresizingMaskIntoConstraints = false
-        addSubview(label)
-        addSubview(slider)
-        NSLayoutConstraint.activate([
-            label.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 14),
-            label.centerYAnchor.constraint(equalTo: centerYAnchor),
-            label.widthAnchor.constraint(equalToConstant: 54),
-            slider.leadingAnchor.constraint(equalTo: label.trailingAnchor, constant: 8),
-            slider.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -12),
-            slider.centerYAnchor.constraint(equalTo: centerYAnchor)
-        ])
-    }
-
-    required init?(coder: NSCoder) {
-        fatalError("init(coder:) has not been implemented")
-    }
-}
-
 // MARK: - Lyrics canvas
 
-private final class LyricsCanvasView: NSView {
+final class LyricsCanvasView: NSView {
     private struct PendingLyricClick {
         let lineIndex: Int
         let screenLocation: NSPoint
@@ -848,7 +621,6 @@ private final class LyricsCanvasView: NSView {
         static let manualScrollFollowDelay: TimeInterval = 3
         static let lineTapProgressFreezeDuration: TimeInterval = 0.55
         static let featherWidth: CGFloat = 10
-        static let animationHeadstart: TimeInterval = 0
         static let clickDragThreshold: CGFloat = 5
     }
 
@@ -860,7 +632,11 @@ private final class LyricsCanvasView: NSView {
         )
     }
 
-    private var typographyScale: CGFloat {
+    private var fontScale = CGFloat(AppPreferences.floatingLyricsFontPercentage) / 100
+    private var activeLyricsColor = AppPreferences.floatingLyricsActiveColor
+    private var inactiveLyricsColor = AppPreferences.floatingLyricsInactiveColor
+
+    private var windowTypographyScale: CGFloat {
         let widthScale = layoutSize.width / 460
         let heightScale = layoutSize.height / 315
         var scale = min(widthScale, heightScale)
@@ -870,6 +646,10 @@ private final class LyricsCanvasView: NSView {
             scale = min(widthScale * 1.12, scale * tallWindowBoost)
         }
         return min(2.2, max(0.85, scale))
+    }
+
+    private var typographyScale: CGFloat {
+        windowTypographyScale * fontScale
     }
 
     private var horizontalInset: CGFloat {
@@ -908,6 +688,7 @@ private final class LyricsCanvasView: NSView {
     }
 
     private var lines: [LyricLine] = []
+    private var hasWordTiming = true
     private var activeIndex: Int?
     private var message: String?
     private var plainText: String?
@@ -916,11 +697,9 @@ private final class LyricsCanvasView: NSView {
     private var lineHeights: [CGFloat] = []
     private var geometryWidth: CGFloat = 0
     private var geometryScale: CGFloat = 0
-    private var geometryLinesID: [String] = []
+    private var needsGeometryRebuild = true
 
-    private lazy var displayLink = DisplayLinkDriver { [weak self] in
-        self?.updateLayerPresentation()
-    }
+    private var boundaryTimer: Timer?
     private var isLiveResizing = false
     private var liveResizeBaseSize: NSSize = .zero
     private var liveResizeBaseTypographyScale: CGFloat = 1
@@ -944,6 +723,7 @@ private final class LyricsCanvasView: NSView {
     private var basePosition: TimeInterval = 0
     private var sampledAt = CACurrentMediaTime()
     private var isPlaying = false
+    private var trackKey: String?
 
     private let edgeMask = CAGradientLayer()
     private let lyricsLayer = NoImplicitAnimationLayer()
@@ -964,7 +744,7 @@ private final class LyricsCanvasView: NSView {
 
     deinit {
         manualScrollEndWorkItem?.cancel()
-        displayLink.stop()
+        boundaryTimer?.invalidate()
     }
 
     override var isFlipped: Bool { true }
@@ -999,6 +779,13 @@ private final class LyricsCanvasView: NSView {
         updateLayerPresentation(animateLineChange: false)
     }
 
+    func reloadLyricsStyle() {
+        fontScale = CGFloat(AppPreferences.floatingLyricsFontPercentage) / 100
+        activeLyricsColor = AppPreferences.floatingLyricsActiveColor
+        inactiveLyricsColor = AppPreferences.floatingLyricsInactiveColor
+        invalidateGeometry()
+    }
+
     func setSupplementaryLyrics(showTranslation: Bool, showTransliteration: Bool) {
         guard showsTranslation != showTranslation
                 || showsTransliteration != showTransliteration else { return }
@@ -1030,40 +817,37 @@ private final class LyricsCanvasView: NSView {
             ) {
             // AppKit forbids recursively rebuilding TextKit content from layout().
             // The next playback update or resize delegate callback performs it.
-            geometryWidth = 0
-            geometryScale = 0
-            geometryLinesID = []
+            needsGeometryRebuild = true
         }
     }
 
     func setLyrics(_ document: LyricsDocument, track: TrackInfo) {
-        let changed = document.lines != lines
+        let changed = document.lines != lines || document.hasKaraoke != hasWordTiming
         lines = document.lines
+        hasWordTiming = document.hasKaraoke
         message = nil
         plainText = nil
-        updateClock(track)
-        activeIndex = document.lineIndex(at: track.position)
+        _ = updateClock(track)
         if changed {
-            invalidateGeometry()
+            activeIndex = nil
+            needsGeometryRebuild = true
         }
-        rebuildLayersIfNeeded()
         updateLayerPresentation(animateLineChange: false)
-        updateTimerState()
         needsDisplay = true
     }
 
     func update(track: TrackInfo, lyrics: LyricsDocument) {
-        if lyrics.lines != lines {
+        if lyrics.lines != lines || lyrics.hasKaraoke != hasWordTiming {
             setLyrics(lyrics, track: track)
             return
         }
-        updateClock(track)
-        rebuildLayersIfNeeded()
-        updateLayerPresentation()
-        updateTimerState()
+        let clockChanged = updateClock(track)
+        updateLayerPresentation(resyncHighlight: clockChanged)
     }
 
     func clear() {
+        trackKey = nil
+        frozenPosition = nil
         lines = []
         message = nil
         plainText = nil
@@ -1091,11 +875,8 @@ private final class LyricsCanvasView: NSView {
     }
 
     func invalidateGeometry() {
-        geometryWidth = 0
-        geometryScale = 0
-        geometryLinesID = []
+        needsGeometryRebuild = true
         if !isLiveResizing {
-            rebuildLayersIfNeeded()
             updateLayerPresentation(animateLineChange: false)
         }
         needsDisplay = true
@@ -1108,7 +889,6 @@ private final class LyricsCanvasView: NSView {
         liveResizeBaseTypographyScale = typographyScale
         isLiveResizing = true
         updateLiveResize()
-        updateTimerState()
     }
 
     func updateLiveResize() {
@@ -1129,7 +909,6 @@ private final class LyricsCanvasView: NSView {
         CATransaction.commit()
         liveResizeBaseSize = .zero
         invalidateGeometry()
-        updateTimerState()
     }
 
     private func applyLiveResizeTransform() {
@@ -1156,17 +935,25 @@ private final class LyricsCanvasView: NSView {
         pendingLyricClick = nil
         isWindowMoving = true
         stopTimer()
+        stopHighlightAnimations()
     }
 
     func endWindowMove() {
         guard isWindowMoving else { return }
         isWindowMoving = false
-        updateTimerState()
+        updateLayerPresentation(resyncHighlight: true)
     }
 
     func setWindowVisible(_ visible: Bool) {
+        guard isWindowVisible != visible else { return }
         isWindowVisible = visible
-        updateTimerState()
+        if visible {
+            updateLayerPresentation(animateLineChange: false)
+        } else {
+            stopTimer()
+            clearKaraokeLayers()
+            needsGeometryRebuild = true
+        }
     }
 
     override func draw(_ dirtyRect: NSRect) {
@@ -1188,16 +975,15 @@ private final class LyricsCanvasView: NSView {
         // Synced lyrics are persistent sublayers and never redraw through AppKit.
     }
 
-    private func rebuildLayersIfNeeded() {
-        let ids = lines.map(\.id)
+    private func rebuildLayersIfNeeded() -> Bool {
         let scale = typographyScale
         guard abs(geometryWidth - layoutSize.width) > 0.5
                 || abs(geometryScale - scale) > 0.01
-                || geometryLinesID != ids else { return }
+                || needsGeometryRebuild else { return false }
 
         geometryWidth = layoutSize.width
         geometryScale = scale
-        geometryLinesID = ids
+        needsGeometryRebuild = false
         let width = contentWidth
         var cursor: CGFloat = 0
         lineCenters = []
@@ -1210,8 +996,12 @@ private final class LyricsCanvasView: NSView {
                 : max(line.time + 2, line.endTime)
             let lineLayer = KaraokeLineLayer(
                 line: line,
+                hasWordTiming: hasWordTiming,
                 fallbackEnd: fallbackEnd,
                 font: activeFont,
+                inactiveColor: inactiveLyricsColor ?? AppPreferences.defaultFloatingLyricsInactiveColor,
+                activeColor: activeLyricsColor ?? AppPreferences.defaultFloatingLyricsActiveColor,
+                supplementaryColor: inactiveLyricsColor ?? NSColor.secondaryLabelColor.withAlphaComponent(0.66),
                 supplementaryText: supplementaryText(for: line),
                 width: width,
                 contentsScale: window?.backingScaleFactor ?? NSScreen.main?.backingScaleFactor ?? 2,
@@ -1237,6 +1027,7 @@ private final class LyricsCanvasView: NSView {
             karaokeLayers[index].position.y = mirroredCenter
         }
         lyricsLayer.isHidden = lines.isEmpty
+        return true
     }
 
     private func drawMessage(_ text: String) {
@@ -1246,7 +1037,7 @@ private final class LyricsCanvasView: NSView {
             string: text,
             attributes: [
                 .font: NSFont.systemFont(
-                    ofSize: min(22, 14 * typographyScale),
+                    ofSize: min(22, 14 * windowTypographyScale),
                     weight: .medium
                 ),
                 .foregroundColor: NSColor.secondaryLabelColor.withAlphaComponent(0.72),
@@ -1277,40 +1068,44 @@ private final class LyricsCanvasView: NSView {
             string: text,
             attributes: [
                 .font: NSFont.systemFont(
-                    ofSize: min(24, 14 * typographyScale),
+                    ofSize: min(24, 14 * windowTypographyScale) * fontScale,
                     weight: .regular
                 ),
-                .foregroundColor: NSColor.labelColor.withAlphaComponent(0.72),
+                .foregroundColor: inactiveLyricsColor ?? NSColor.labelColor.withAlphaComponent(0.72),
                 .paragraphStyle: paragraph
             ]
         )
         attributed.draw(
             with: NSRect(
                 x: contentOriginX,
-                y: 20 * min(1.6, typographyScale),
+                y: 20 * min(1.6, windowTypographyScale),
                 width: contentWidth,
-                height: max(0, bounds.height - 40 * min(1.6, typographyScale))
+                height: max(0, bounds.height - 40 * min(1.6, windowTypographyScale))
             ),
             options: [.usesLineFragmentOrigin, .usesFontLeading]
         )
     }
 
-    private func updateClock(_ track: TrackInfo) {
+    private func updateClock(_ track: TrackInfo) -> Bool {
         let now = CACurrentMediaTime()
-        if let frozenPosition,
-           abs(track.position - frozenPosition) < 0.8 {
+        let estimated = interpolatedPosition(at: now)
+        let playing = track.state == .playing
+        let key = track.identityKey
+        let changedTrack = key != trackKey
+        trackKey = key
+        let seekConfirmed = frozenPosition.map {
+            now >= frozenPositionDeadline || abs(track.position - $0) < 0.8
+        } ?? false
+        if seekConfirmed || changedTrack {
             self.frozenPosition = nil
             frozenPositionDeadline = 0
         }
-        let estimated = interpolatedPosition(at: now)
-        let error = track.position - estimated
-        if isPlaying, abs(error) < 0.75 {
-            basePosition = estimated + error * 0.06
-        } else {
-            basePosition = track.position
-        }
+        guard changedTrack || seekConfirmed || playing != isPlaying
+                || abs(track.position - estimated) > (playing ? 0.12 : 0) else { return false }
+        basePosition = track.position
         sampledAt = now
-        isPlaying = track.state == .playing
+        isPlaying = playing
+        return true
     }
 
     private func interpolatedPosition(at now: CFTimeInterval) -> TimeInterval {
@@ -1338,20 +1133,14 @@ private final class LyricsCanvasView: NSView {
         return result
     }
 
-    private func updateLayerPresentation(animateLineChange: Bool = true) {
-        guard !lines.isEmpty else { return }
-        if !isLiveResizing {
-            rebuildLayersIfNeeded()
-        }
-
+    private func updateLayerPresentation(animateLineChange: Bool = true, resyncHighlight: Bool = false) {
+        guard isWindowVisible, !lines.isEmpty else { return }
+        let rebuilt = !isLiveResizing && rebuildLayersIfNeeded()
         let frameTime = CACurrentMediaTime()
+        let seekExpired = frozenPosition != nil && frameTime >= frozenPositionDeadline
+        if seekExpired { frozenPosition = nil }
         let position = interpolatedPosition(at: frameTime)
-        let resolvedIndex: Int
-        if let index = lineIndex(at: position) {
-            resolvedIndex = index
-        } else {
-            resolvedIndex = 0
-        }
+        let resolvedIndex = lineIndex(at: position) ?? 0
         let lineChanged = activeIndex != resolvedIndex
         let previousIndex = activeIndex
         activeIndex = resolvedIndex
@@ -1372,25 +1161,22 @@ private final class LyricsCanvasView: NSView {
         }
         let autoFollowSuppressed = isManualScrolling || autoFollowResumeDeadline > frameTime
         let needsScrollUpdate = visualScrollIndex != scrollIndex
+        let updateHighlight = lineChanged || rebuilt || resyncHighlight || seekExpired || !animateLineChange
+        scheduleBoundary(at: frameTime, position: position, line: resolvedIndex, scrollIndex: scrollIndex)
+        guard needsLineStateUpdate || needsScrollUpdate && !autoFollowSuppressed || updateHighlight else { return }
 
         CATransaction.begin()
         CATransaction.setDisableActions(true)
         if needsLineStateUpdate || !animateLineChange {
             updateLineStates(activeIndex: resolvedIndex, animated: animateLineChange)
-            if !animateLineChange
+            if rebuilt || !animateLineChange
                 || previousIndex == nil
                 || abs((previousIndex ?? resolvedIndex) - resolvedIndex) > 1 {
                 for (index, lineLayer) in karaokeLayers.enumerated() where index != resolvedIndex {
-                    lineLayer.updateProgress(
-                        position: position + AnimationSpec.animationHeadstart,
-                        animated: animateLineChange
-                    )
+                    lineLayer.updateProgress(position: position, playing: false)
                 }
-            } else if let previousIndex, previousIndex < karaokeLayers.count {
-                karaokeLayers[previousIndex].updateProgress(
-                    position: position + AnimationSpec.animationHeadstart,
-                    animated: animateLineChange
-                )
+            } else if let previousIndex, previousIndex != resolvedIndex, karaokeLayers.indices.contains(previousIndex) {
+                karaokeLayers[previousIndex].updateProgress(position: position, playing: false)
             }
         }
         if !autoFollowSuppressed && (needsScrollUpdate || !animateLineChange) {
@@ -1402,10 +1188,12 @@ private final class LyricsCanvasView: NSView {
                 animated: animateLineChange && isContinuousAdvance
             )
         }
-        karaokeLayers[resolvedIndex].updateProgress(
-            position: position + AnimationSpec.animationHeadstart,
-            animated: animateLineChange
-        )
+        if updateHighlight {
+            karaokeLayers[resolvedIndex].updateProgress(
+                position: position,
+                playing: isPlaying && !isWindowMoving && frozenPosition == nil
+            )
+        }
         CATransaction.commit()
     }
 
@@ -1481,6 +1269,7 @@ private final class LyricsCanvasView: NSView {
         karaokeLayers = []
         visualActiveIndex = nil
         visualScrollIndex = nil
+        hoveredLineIndex = nil
         lyricsLayer.removeAnimation(forKey: "lineScroll")
         browsingIndex = nil
         isManualScrolling = false
@@ -1562,6 +1351,7 @@ private final class LyricsCanvasView: NSView {
         if let activeIndex {
             updateLineStates(activeIndex: activeIndex, animated: true)
         }
+        updateLayerPresentation()
     }
 
     private func nearestLineIndex(toScrollPosition position: CGFloat) -> Int? {
@@ -1646,7 +1436,7 @@ private final class LyricsCanvasView: NSView {
         autoFollowResumeDeadline = frozenPositionDeadline
         visualScrollIndex = nil
         scroll(to: selectedIndex, animated: true)
-        updateLayerPresentation()
+        updateLayerPresentation(resyncHighlight: true)
         onSeek?(target)
     }
 
@@ -1682,87 +1472,52 @@ private final class LyricsCanvasView: NSView {
         }
     }
 
-    private func activateTimer() {
-        guard isPlaying,
-              isWindowVisible,
-              !isWindowMoving else { return }
-        displayLink.start()
-    }
-
-    private func updateTimerState() {
-        if isPlaying, isWindowVisible, !isWindowMoving, !lines.isEmpty {
-            activateTimer()
-        } else {
-            stopTimer()
+    /// Highlight and glyph motion run on the layer tree. The app wakes for
+    /// line changes, scroll anticipation, and temporary interaction state.
+    private func scheduleBoundary(at now: CFTimeInterval, position: TimeInterval, line: Int, scrollIndex: Int) {
+        var deadline = frozenPosition.map { _ in frozenPositionDeadline } ?? .infinity
+        if !isManualScrolling, autoFollowResumeDeadline > now {
+            deadline = min(deadline, autoFollowResumeDeadline)
         }
+        if isPlaying, frozenPosition == nil {
+            if position < lines[line].time {
+                deadline = min(deadline, now + lines[line].time - position)
+            } else if lines.indices.contains(line + 1) {
+                let next = lines[line + 1].time
+                let lead = scrollIndex == line ? AnimationSpec.lineScrollHeadstart : 0
+                deadline = min(deadline, now + max(0, next - lead - position))
+            }
+        }
+        guard !isWindowMoving, deadline.isFinite else {
+            stopTimer()
+            return
+        }
+        let delay = max(0.002, deadline - CACurrentMediaTime())
+        if let boundaryTimer, abs(boundaryTimer.fireDate.timeIntervalSinceNow - delay) < 0.004 { return }
+        stopTimer()
+        let timer = Timer(timeInterval: delay, repeats: false) { [weak self] _ in
+            self?.boundaryTimer = nil
+            self?.updateLayerPresentation()
+        }
+        timer.tolerance = 0.003
+        boundaryTimer = timer
+        RunLoop.main.add(timer, forMode: .common)
     }
 
     private func stopTimer() {
-        displayLink.stop()
-    }
-}
-
-private final class DisplayLinkDriver {
-    private let onFrame: () -> Void
-    private let lock = NSLock()
-    private var displayLink: CVDisplayLink?
-    private var framePending = false
-
-    init(onFrame: @escaping () -> Void) {
-        self.onFrame = onFrame
+        boundaryTimer?.invalidate()
+        boundaryTimer = nil
     }
 
-    deinit {
-        stop()
-    }
-
-    func start() {
-        if displayLink == nil {
-            var link: CVDisplayLink?
-            guard CVDisplayLinkCreateWithActiveCGDisplays(&link) == kCVReturnSuccess,
-                  let link else { return }
-            CVDisplayLinkSetOutputCallback(
-                link,
-                { _, _, _, _, _, context in
-                    guard let context else { return kCVReturnError }
-                    Unmanaged<DisplayLinkDriver>
-                        .fromOpaque(context)
-                        .takeUnretainedValue()
-                        .scheduleFrame()
-                    return kCVReturnSuccess
-                },
-                Unmanaged.passUnretained(self).toOpaque()
-            )
-            displayLink = link
-        }
-        guard let displayLink, !CVDisplayLinkIsRunning(displayLink) else { return }
-        CVDisplayLinkStart(displayLink)
-    }
-
-    func stop() {
-        guard let displayLink, CVDisplayLinkIsRunning(displayLink) else { return }
-        CVDisplayLinkStop(displayLink)
-        lock.lock()
-        framePending = false
-        lock.unlock()
-    }
-
-    private func scheduleFrame() {
-        lock.lock()
-        guard !framePending else {
-            lock.unlock()
-            return
-        }
-        framePending = true
-        lock.unlock()
-
-        DispatchQueue.main.async { [weak self] in
-            guard let self else { return }
-            self.lock.lock()
-            self.framePending = false
-            self.lock.unlock()
-            self.onFrame()
-        }
+    private func stopHighlightAnimations() {
+        guard let activeIndex, karaokeLayers.indices.contains(activeIndex) else { return }
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        karaokeLayers[activeIndex].updateProgress(
+            position: interpolatedPosition(at: CACurrentMediaTime()),
+            playing: false
+        )
+        CATransaction.commit()
     }
 }
 
@@ -1945,26 +1700,25 @@ private final class KaraokeGlyphFragmentLayer: NoImplicitAnimationLayer {
 }
 
 private final class ProgressMaskSegmentLayer: NoImplicitAnimationLayer {
-    private let fillLayer: NoImplicitAnimationLayer
     private let gradientLayer: CAGradientLayer
     private let segmentWidth: CGFloat
     private let featherWidth: CGFloat
-    private var lastFraction: CGFloat = -1
+    private static let sweepKey = "glyphSweep"
 
     init(rect: CGRect, featherWidth: CGFloat) {
-        fillLayer = NoImplicitAnimationLayer()
         gradientLayer = CAGradientLayer()
         segmentWidth = rect.width
         self.featherWidth = min(featherWidth, max(1, rect.width))
         super.init()
         frame = rect.insetBy(dx: 0, dy: -2)
         masksToBounds = true
-        fillLayer.backgroundColor = NSColor.white.cgColor
-        gradientLayer.colors = [NSColor.white.cgColor, NSColor.clear.cgColor]
-        gradientLayer.locations = [0, 1]
+        let sweepWidth = segmentWidth + self.featherWidth
+        gradientLayer.colors = [NSColor.white.cgColor, NSColor.white.cgColor, NSColor.clear.cgColor]
+        gradientLayer.locations = [0, NSNumber(value: segmentWidth / sweepWidth), 1]
         gradientLayer.startPoint = CGPoint(x: 0, y: 0.5)
         gradientLayer.endPoint = CGPoint(x: 1, y: 0.5)
-        addSublayer(fillLayer)
+        gradientLayer.anchorPoint = .zero
+        gradientLayer.bounds = CGRect(x: 0, y: 0, width: sweepWidth, height: bounds.height)
         addSublayer(gradientLayer)
         update(fraction: 0)
     }
@@ -1977,53 +1731,38 @@ private final class ProgressMaskSegmentLayer: NoImplicitAnimationLayer {
         guard let source = layer as? ProgressMaskSegmentLayer else {
             fatalError("Unexpected layer copy")
         }
-        fillLayer = source.fillLayer
         gradientLayer = source.gradientLayer
         segmentWidth = source.segmentWidth
         featherWidth = source.featherWidth
-        lastFraction = source.lastFraction
         super.init(layer: layer)
     }
 
-    func update(fraction: Double) {
+    func update(fraction: Double, startTime: CFTimeInterval? = nil, remaining: TimeInterval = 0) {
         let fraction = CGFloat(min(1, max(0, fraction)))
-        if (fraction == 0 && lastFraction == 0)
-            || (fraction == 1 && lastFraction == 1) {
-            return
+        let origin = (fraction - 1) * segmentWidth - featherWidth
+        gradientLayer.removeAnimation(forKey: Self.sweepKey)
+        if let startTime, remaining > 0 {
+            isHidden = false
+            // A fully sung glyph stays filled once the feather leaves it.
+            gradientLayer.position.x = 0
+            let sweep = CABasicAnimation(keyPath: "position.x")
+            sweep.fromValue = origin
+            sweep.toValue = -featherWidth
+            sweep.beginTime = startTime
+            sweep.duration = remaining
+            sweep.fillMode = .backwards
+            sweep.timingFunction = CAMediaTimingFunction(name: .linear)
+            gradientLayer.add(sweep, forKey: Self.sweepKey)
+        } else {
+            isHidden = fraction == 0
+            gradientLayer.position.x = fraction >= 1 ? 0 : origin
         }
-        lastFraction = fraction
-        guard fraction > 0 else {
-            isHidden = true
-            return
-        }
-        isHidden = false
-        if fraction >= 1 {
-            fillLayer.frame = bounds
-            gradientLayer.isHidden = true
-            return
-        }
-
-        let width = segmentWidth * fraction
-        fillLayer.frame = CGRect(
-            x: 0,
-            y: 0,
-            width: max(0, width - featherWidth),
-            height: bounds.height
-        )
-        gradientLayer.isHidden = false
-        gradientLayer.frame = CGRect(
-            x: width - featherWidth,
-            y: 0,
-            width: featherWidth,
-            height: bounds.height
-        )
     }
 }
 
 private final class TimedGlyphUnitLayer: NoImplicitAnimationLayer {
     private let lift: CGFloat
     private var fragmentLayers: [KaraokeGlyphFragmentLayer] = []
-    private var isLifted = false
 
     init(size: CGSize, lift: CGFloat) {
         self.lift = lift
@@ -2043,7 +1782,6 @@ private final class TimedGlyphUnitLayer: NoImplicitAnimationLayer {
         }
         lift = source.lift
         fragmentLayers = source.fragmentLayers
-        isLifted = source.isLifted
         super.init(layer: layer)
     }
 
@@ -2056,24 +1794,21 @@ private final class TimedGlyphUnitLayer: NoImplicitAnimationLayer {
         fragmentLayers.forEach { $0.prepareForDisplay() }
     }
 
-    func setLifted(_ lifted: Bool, animated: Bool) {
-        guard isLifted != lifted else { return }
-        isLifted = lifted
-        let target = CATransform3DMakeTranslation(0, lifted ? -lift : 0, 0)
-        let current = presentation()?.transform ?? transform
+    func updateLift(elapsed: TimeInterval, playing: Bool, now: CFTimeInterval) {
+        let raised = CATransform3DMakeTranslation(0, -lift, 0)
+        let target = elapsed >= 0 || playing ? raised : CATransform3DIdentity
         transform = target
-
-        guard animated else {
-            removeAnimation(forKey: "syllableLift")
-            return
-        }
+        removeAnimation(forKey: "syllableLift")
+        guard playing, elapsed < 0.35 else { return }
         let spring = CASpringAnimation(keyPath: "transform")
-        spring.fromValue = current
+        spring.fromValue = CATransform3DIdentity
         spring.toValue = target
         spring.mass = 1
         spring.stiffness = 14
         spring.damping = 7
         spring.duration = spring.settlingDuration
+        spring.beginTime = now - elapsed
+        spring.fillMode = .backwards
         add(spring, forKey: "syllableLift")
     }
 }
@@ -2109,8 +1844,12 @@ private final class KaraokeLineLayer: NoImplicitAnimationLayer {
 
     init(
         line: LyricLine,
+        hasWordTiming: Bool,
         fallbackEnd: TimeInterval,
         font: NSFont,
+        inactiveColor: NSColor,
+        activeColor: NSColor,
+        supplementaryColor: NSColor,
         supplementaryText: String?,
         width: CGFloat,
         contentsScale: CGFloat,
@@ -2120,14 +1859,14 @@ private final class KaraokeLineLayer: NoImplicitAnimationLayer {
         upcomingLayer = KaraokeTextLayer(
             text: text,
             font: font,
-            color: NSColor.labelColor.withAlphaComponent(0.30),
+            color: inactiveColor,
             width: width,
             scale: contentsScale
         )
         highlightedLayer = KaraokeTextLayer(
             text: text,
             font: font,
-            color: NSColor.labelColor.withAlphaComponent(0.98),
+            color: activeColor,
             width: width,
             scale: contentsScale
         )
@@ -2135,7 +1874,7 @@ private final class KaraokeLineLayer: NoImplicitAnimationLayer {
             supplementaryLayer = KaraokeTextLayer(
                 text: supplementaryText,
                 font: NSFont.systemFont(ofSize: max(11, font.pointSize * 0.67), weight: .regular),
-                color: NSColor.secondaryLabelColor.withAlphaComponent(0.66),
+                color: supplementaryColor,
                 width: width,
                 scale: contentsScale
             )
@@ -2147,7 +1886,19 @@ private final class KaraokeLineLayer: NoImplicitAnimationLayer {
 
         var location = 0
         var built: [TimedRange] = []
-        if line.words.isEmpty {
+        let shouldSweep = hasWordTiming || AppPreferences.floatingLyricsSimulateWordTiming
+        if !shouldSweep {
+            let length = (text as NSString).length
+            if length > 0 {
+                built.append(
+                    TimedRange(
+                        characterRange: NSRange(location: 0, length: length),
+                        start: line.time,
+                        end: line.time + 0.01
+                    )
+                )
+            }
+        } else if line.words.isEmpty {
             let length = (text as NSString).length
             if length > 0 {
                 built.append(
@@ -2299,18 +2050,20 @@ private final class KaraokeLineLayer: NoImplicitAnimationLayer {
         }
     }
 
-    func updateProgress(position: TimeInterval, animated: Bool = true) {
+    func updateProgress(position: TimeInterval, playing: Bool) {
+        let now = playing ? convertTime(CACurrentMediaTime(), from: nil) : 0
+        let animateLift = playing && !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
         for timedMask in timedMasks {
             let duration = max(0.01, timedMask.end - timedMask.start)
+            let elapsed = position - timedMask.start
             timedMask.layer.update(
-                fraction: (position - timedMask.start) / duration
+                fraction: elapsed / duration,
+                startTime: playing ? now + max(0, -elapsed) : nil,
+                remaining: duration - max(0, elapsed)
             )
         }
         for timedUnit in timedUnits {
-            timedUnit.layer.setLifted(
-                position >= timedUnit.start,
-                animated: animated
-            )
+            timedUnit.layer.updateLift(elapsed: position - timedUnit.start, playing: animateLift, now: now)
         }
     }
 
