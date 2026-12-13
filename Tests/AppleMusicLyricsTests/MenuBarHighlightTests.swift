@@ -263,4 +263,272 @@ final class MenuBarHighlightTests: XCTestCase {
         XCTAssertEqual(estimated.words, [LyricWord(text: "Last", start: 12, end: 14)])
         XCTAssertEqual(estimated.translation, "Final")
     }
+
+    func testClockCorrectionSmoothsOnlySmallPlayingDrift() {
+        XCTAssertEqual(
+            KaraokeStatusTitleView.clockCorrection(error: 0.1, isPlaying: true, mustSnap: false), .smooth)
+        XCTAssertEqual(
+            KaraokeStatusTitleView.clockCorrection(error: -0.24, isPlaying: true, mustSnap: false), .smooth)
+        XCTAssertEqual(
+            KaraokeStatusTitleView.clockCorrection(error: 0.25, isPlaying: true, mustSnap: false), .snap)
+        XCTAssertEqual(
+            KaraokeStatusTitleView.clockCorrection(error: 0.0005, isPlaying: true, mustSnap: false), .none)
+        XCTAssertEqual(
+            KaraokeStatusTitleView.clockCorrection(error: 0.1, isPlaying: true, mustSnap: true), .snap)
+        XCTAssertEqual(
+            KaraokeStatusTitleView.clockCorrection(error: 0, isPlaying: false, mustSnap: false), .none)
+        XCTAssertEqual(
+            KaraokeStatusTitleView.clockCorrection(error: 0.1, isPlaying: false, mustSnap: false), .snap,
+            "Paused samples are authoritative (e.g. after a seek) and always snap")
+    }
+
+    func testSungWidthInterpolatesBetweenWordBoundaries() {
+        typealias Point = KaraokeStatusTitleView.Point
+        let points = [
+            Point(time: 1, width: 0),
+            Point(time: 2, width: 10),
+            Point(time: 4, width: 30),
+            Point(time: 5, width: 30)
+        ]
+        XCTAssertEqual(KaraokeStatusTitleView.sungWidth(at: 0, points: points).width, 0)
+        XCTAssertEqual(KaraokeStatusTitleView.sungWidth(at: 1.5, points: points).width, 5, accuracy: 0.0001)
+        XCTAssertEqual(KaraokeStatusTitleView.sungWidth(at: 2, points: points).width, 10, accuracy: 0.0001)
+        XCTAssertEqual(KaraokeStatusTitleView.sungWidth(at: 3, points: points).width, 20, accuracy: 0.0001)
+        XCTAssertEqual(KaraokeStatusTitleView.sungWidth(at: 6, points: points).width, 30, accuracy: 0.0001)
+        XCTAssertEqual(KaraokeStatusTitleView.sungWidth(at: 3, points: points).remaining.map(\.time), [4, 5])
+        XCTAssertEqual(KaraokeStatusTitleView.sungWidth(at: 3, points: []).width, 0)
+    }
+
+    func testKeyframesClampDuplicateAndOutOfOrderPoints() {
+        typealias Point = KaraokeStatusTitleView.Point
+        let points = [
+            Point(time: 2, width: 10),
+            Point(time: 2, width: 20),
+            Point(time: 3, width: 15),
+            Point(time: 4, width: 40)
+        ]
+        let frames = KaraokeStatusTitleView.keyframes(remaining: points, position: 1, currentWidth: 0)
+        XCTAssertEqual(frames.widths, [0, 20, 20, 40])
+        XCTAssertEqual(frames.times.count, 4)
+        for (actual, expected) in zip(frames.times.map(\.doubleValue), [0, 1.0 / 3.0, 2.0 / 3.0, 1]) {
+            XCTAssertEqual(actual, expected, accuracy: 0.0001)
+        }
+        let empty = KaraokeStatusTitleView.keyframes(remaining: [Point](), position: 1, currentWidth: 7)
+        XCTAssertEqual(empty.times.map(\.doubleValue), [0])
+        XCTAssertEqual(empty.widths, [7])
+    }
+
+    func testSameLinePollKeepsAnimationAndSeekReplacesItAtCurrentWidth() throws {
+        let view = KaraokeStatusTitleView(frame: NSRect(x: 0, y: 0, width: 200, height: 28))
+        let line = LyricLine(
+            time: 1, text: "Hello there my friend",
+            words: [LyricWord(text: "Hello there my friend", start: 1, end: 12)]
+        )
+        let track = TrackInfo(title: "Song", artist: "", album: "", duration: 20, position: 1, state: .playing)
+        XCTAssertEqual(view.update(line: line, track: track, sweep: true), line.text)
+
+        let strip = try XCTUnwrap(view.layer?.sublayers?.first)
+        let mask = try XCTUnwrap(strip.sublayers?.last?.mask)
+        let animation = try XCTUnwrap(mask.animation(forKey: "bounds.size.width") as? CAKeyframeAnimation)
+        XCTAssertEqual(
+            mask.bounds.width, 0, accuracy: 0.5,
+            "The model rests at the current width; the animation presents the sweep")
+        XCTAssertEqual(animation.fillMode, .forwards)
+        XCTAssertFalse(animation.isRemovedOnCompletion)
+        XCTAssertEqual(
+            (animation.values?.last as? NSNumber)?.doubleValue ?? -1,
+            Double(strip.bounds.width), accuracy: 0.0001)
+
+        XCTAssertEqual(view.update(line: line, track: track, sweep: true), line.text)
+        XCTAssertTrue(
+            mask.animation(forKey: "bounds.size.width") === animation,
+            "A same-line poll with negligible drift must not restart the sweep")
+
+        XCTAssertEqual(view.update(line: line, track: track.atPosition(6), sweep: true), line.text)
+        let seekAnimation = try XCTUnwrap(mask.animation(forKey: "bounds.size.width") as? CAKeyframeAnimation)
+        XCTAssertFalse(seekAnimation === animation, "A seek re-anchors the sweep")
+        XCTAssertGreaterThan(mask.bounds.width, 0)
+        XCTAssertLessThan(mask.bounds.width, strip.bounds.width)
+    }
+
+    func testLineChangeEntranceAnimationIsRemovedBySameLineSeek() throws {
+        let view = KaraokeStatusTitleView(frame: NSRect(x: 0, y: 0, width: 200, height: 28))
+        func track(at position: TimeInterval) -> TrackInfo {
+            TrackInfo(title: "Song", artist: "", album: "", duration: 20, position: position, state: .playing)
+        }
+        let first = LyricLine(
+            time: 1, text: "First line here",
+            words: [LyricWord(text: "First line here", start: 1, end: 5)]
+        )
+        let second = LyricLine(
+            time: 5, text: "Second line here",
+            words: [LyricWord(text: "Second line here", start: 5, end: 9)]
+        )
+        XCTAssertEqual(view.update(line: first, track: track(at: 1), sweep: true), first.text)
+        let strip = try XCTUnwrap(view.layer?.sublayers?.first)
+        if NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
+            XCTAssertNil(strip.animation(forKey: "opacity"))
+            return
+        }
+        let fade = try XCTUnwrap(strip.animation(forKey: "opacity") as? CABasicAnimation)
+        XCTAssertEqual((fade.fromValue as? NSNumber)?.doubleValue ?? -1, 0.35, accuracy: 0.0001)
+        XCTAssertEqual(fade.fillMode, .forwards)
+        XCTAssertFalse(fade.isRemovedOnCompletion)
+
+        XCTAssertEqual(view.update(line: second, track: track(at: 5), sweep: true), second.text)
+        let secondFade = try XCTUnwrap(strip.animation(forKey: "opacity") as? CABasicAnimation)
+        XCTAssertFalse(secondFade === fade, "A line change re-runs the entrance")
+
+        XCTAssertEqual(view.update(line: second, track: track(at: 8.5), sweep: true), second.text)
+        XCTAssertNil(
+            strip.animation(forKey: "opacity"),
+            "A same-line seek relayouts without re-running the entrance")
+        XCTAssertNil(strip.animation(forKey: "position.y"))
+    }
+
+    func testPausedRTLLineCoversPausePrefix() throws {
+        let text = "هذه كلمات طويلة"
+        let view = KaraokeStatusTitleView(frame: NSRect(x: 0, y: 0, width: 200, height: 28))
+        let line = LyricLine(time: 0, text: text, words: [LyricWord(text: text, start: 0, end: 10)])
+        let track = TrackInfo(title: "Song", artist: "", album: "", duration: 20, position: 0, state: .paused)
+        XCTAssertEqual(view.update(line: line, track: track, sweep: true), "⏸ " + text)
+        let strip = try XCTUnwrap(view.layer?.sublayers?.first)
+        let mask = try XCTUnwrap(strip.sublayers?.last?.mask)
+        XCTAssertGreaterThan(mask.bounds.width, 3, "The pause prefix is already covered for RTL lines")
+        XCTAssertLessThan(mask.bounds.width, 40)
+    }
+
+    func testEstimatedTimingKeepsWordsWhenNextLinePrecedesFirstWord() throws {
+        let line = LyricLine(
+            time: 2, text: "Hello world",
+            words: [LyricWord(text: "Hello world", start: 5, end: 6)]
+        )
+        let document = LyricsDocument(
+            lines: [line, LyricLine(time: 4, text: "Next")],
+            plainText: nil, source: "test", isSynced: true, wordTiming: .none
+        )
+        let estimated = MenuBarController.lineWithEstimatedTiming(line, in: document, at: 0, duration: 20)
+        XCTAssertEqual(estimated.words.map(\.text), ["Hello", "world"])
+        let first = try XCTUnwrap(estimated.words.first)
+        let last = try XCTUnwrap(estimated.words.last)
+        XCTAssertEqual(first.start, 5, accuracy: 0.0001)
+        XCTAssertEqual(last.end, 5.01, accuracy: 0.0001)
+        XCTAssertTrue(estimated.words.allSatisfy { $0.end > $0.start })
+    }
+
+    func testPresentationLineIndexHandlesEmptyLineBreaks() {
+        func document(_ lines: [LyricLine]) -> LyricsDocument {
+            LyricsDocument(lines: lines, plainText: nil, source: "test", isSynced: true, wordTiming: .none)
+        }
+        func line(_ time: TimeInterval, _ text: String) -> LyricLine { LyricLine(time: time, text: text) }
+
+        let shortBreak = document([line(1, "One"), line(2, ""), line(2.8, "Two")])
+        XCTAssertNil(MenuBarController.presentationLineIndex(in: shortBreak, at: 0.5))
+        XCTAssertEqual(MenuBarController.presentationLineIndex(in: shortBreak, at: 1.5), 0)
+        XCTAssertEqual(
+            MenuBarController.presentationLineIndex(in: shortBreak, at: 2.2), 0,
+            "A short empty break keeps the completed line instead of blanking")
+        XCTAssertEqual(MenuBarController.presentationLineIndex(in: shortBreak, at: 2.9), 2)
+
+        let longBreak = document([line(1, "One"), line(2, ""), line(10, "Two")])
+        XCTAssertNil(
+            MenuBarController.presentationLineIndex(in: longBreak, at: 5),
+            "A long instrumental break shows the compact launcher")
+
+        let leading = document([line(0, "  "), line(1, "One")])
+        XCTAssertNil(MenuBarController.presentationLineIndex(in: leading, at: 0.5))
+
+        let trailing = document([line(1, "One"), line(2, "")])
+        XCTAssertEqual(MenuBarController.presentationLineIndex(in: trailing, at: 5), 0)
+
+        let multiShort = document([line(1, "One"), line(2, ""), line(2.5, " "), line(4.5, "Two")])
+        XCTAssertEqual(MenuBarController.presentationLineIndex(in: multiShort, at: 3), 0)
+        let multiLong = document([line(1, "One"), line(2, ""), line(4, ""), line(9, "Two")])
+        XCTAssertNil(MenuBarController.presentationLineIndex(in: multiLong, at: 5))
+    }
+
+    func testShortEmptyGapKeepsCompletedLineUntilNextLine() async throws {
+        let defaults = UserDefaults.standard
+        let modeKey = "menuBarLyrics.mode"
+        let previousMode = defaults.object(forKey: modeKey)
+        let previousVisibility = AppPreferences.menuBarLyricsVisible
+        let previousSweep = AppPreferences.menuBarLyricsSweep
+        let previousPaused = AppPreferences.menuBarShowWhilePaused
+        defer {
+            defaults.set(previousMode, forKey: modeKey)
+            AppPreferences.menuBarLyricsVisible = previousVisibility
+            AppPreferences.menuBarLyricsSweep = previousSweep
+            AppPreferences.menuBarShowWhilePaused = previousPaused
+        }
+        defaults.set("original", forKey: modeKey)
+        AppPreferences.menuBarLyricsVisible = true
+        AppPreferences.menuBarLyricsSweep = true
+        AppPreferences.menuBarShowWhilePaused = false
+
+        let controller = MenuBarController(state: AppUIState())
+        let properties = Mirror(reflecting: controller).children
+        let item = try XCTUnwrap(properties.first { $0.label == "statusItem" }?.value as? NSStatusItem)
+        let lyrics = LyricsDocument(
+            lines: [
+                LyricLine(time: 1, text: "One"),
+                LyricLine(time: 2, text: ""),
+                LyricLine(time: 2.8, text: "Two")
+            ],
+            plainText: nil, source: "test", isSynced: true, wordTiming: .none
+        )
+        let track = TrackInfo(title: "Song", artist: "", album: "", duration: 5, position: 1.9, state: .playing)
+        controller.updateKaraokeProgress(track: track, lyrics: lyrics)
+        XCTAssertEqual(item.button?.accessibilityLabel(), "One")
+
+        var sawNextLine = false
+        var blanked = false
+        for _ in 0..<40 {
+            try await Task.sleep(nanoseconds: 30_000_000)
+            let label = item.button?.accessibilityLabel()
+            if label == "Apple Music Lyrics" { blanked = true }
+            if label == "Two" { sawNextLine = true; break }
+        }
+        XCTAssertFalse(blanked, "A short empty gap must not blank the title")
+        XCTAssertTrue(sawNextLine)
+    }
+
+    func testSubSecondDurationJitterDoesNotRestartHighlight() throws {
+        let defaults = UserDefaults.standard
+        let modeKey = "menuBarLyrics.mode"
+        let previousMode = defaults.object(forKey: modeKey)
+        let previousVisibility = AppPreferences.menuBarLyricsVisible
+        let previousSweep = AppPreferences.menuBarLyricsSweep
+        let previousPaused = AppPreferences.menuBarShowWhilePaused
+        defer {
+            defaults.set(previousMode, forKey: modeKey)
+            AppPreferences.menuBarLyricsVisible = previousVisibility
+            AppPreferences.menuBarLyricsSweep = previousSweep
+            AppPreferences.menuBarShowWhilePaused = previousPaused
+        }
+        defaults.set("original", forKey: modeKey)
+        AppPreferences.menuBarLyricsVisible = true
+        AppPreferences.menuBarLyricsSweep = true
+        AppPreferences.menuBarShowWhilePaused = false
+
+        let controller = MenuBarController(state: AppUIState())
+        let properties = Mirror(reflecting: controller).children
+        let renderer = try XCTUnwrap(properties.first { $0.label == "karaokeTitleView" }?.value as? NSView)
+        func sweepAnimation() -> CAKeyframeAnimation? {
+            renderer.layer?.sublayers?.first?.sublayers?.last?.mask?
+                .animation(forKey: "bounds.size.width") as? CAKeyframeAnimation
+        }
+        let lyrics = LyricsDocument(
+            lines: [LyricLine(time: 12, text: "Last line here")],
+            plainText: nil, source: "test", isSynced: true, wordTiming: .none
+        )
+        func track(duration: TimeInterval) -> TrackInfo {
+            TrackInfo(title: "Song", artist: "", album: "", duration: duration, position: 12.5, state: .playing)
+        }
+        controller.updateKaraokeProgress(track: track(duration: 14), lyrics: lyrics)
+        let first = try XCTUnwrap(sweepAnimation())
+        controller.updateKaraokeProgress(track: track(duration: 14.1), lyrics: lyrics)
+        XCTAssertTrue(
+            sweepAnimation() === first,
+            "Sub-second duration jitter must not rebuild the line and restart the sweep")
+    }
 }

@@ -11,7 +11,7 @@ final class MenuBarController: NSObject, NSPopoverDelegate {
     private var lyricBoundaryTimer: Timer?
     private var lyricBoundary: CFTimeInterval?
     private var lyricSample: (track: TrackInfo, lyrics: LyricsDocument, time: CFTimeInterval)?
-    private var preparedLine: (lyrics: LyricsDocument, index: Int, mode: MenuBarLyricsMode, duration: TimeInterval, line: LyricLine)?
+    private var preparedLine: (lyrics: LyricsDocument, index: Int, mode: MenuBarLyricsMode, durationKey: Double, line: LyricLine)?
 
     init(state: AppUIState) {
         self.state = state
@@ -51,15 +51,15 @@ final class MenuBarController: NSObject, NSPopoverDelegate {
         let elapsed = advancing ? max(0, now - sampledAt) : 0
         let estimated = track.position + elapsed
         let position = track.duration > 0 ? min(estimated, track.duration) : estimated
-        let index = lyrics.lineIndex(at: position)
-        let nextIndex = index.map { $0 + 1 } ?? 0
+        let rawIndex = lyrics.lineIndex(at: position)
+        let nextIndex = rawIndex.map { $0 + 1 } ?? 0
         if advancing, lyrics.lines.indices.contains(nextIndex),
            track.duration <= 0 || lyrics.lines[nextIndex].time <= track.duration {
             scheduleLyricBoundary(at: sampledAt + (lyrics.lines[nextIndex].time - track.position))
         } else {
             cancelLyricBoundary()
         }
-        guard let index else {
+        guard let index = Self.presentationLineIndex(in: lyrics, at: position) else {
             setTitle(compactTitle(for: track))
             return
         }
@@ -72,16 +72,20 @@ final class MenuBarController: NSObject, NSPopoverDelegate {
     }
 
     private func preparedLine(in lyrics: LyricsDocument, at index: Int, mode: MenuBarLyricsMode, duration: TimeInterval) -> LyricLine {
+        // Rounded like TrackInfo.identityKey: sub-second duration jitter
+        // between polls must not rebuild the line (new word timings) and
+        // restart the highlight animation on every poll.
+        let durationKey = duration.rounded()
         if let cached = preparedLine,
            cached.index == index,
            cached.mode == mode,
-           cached.duration == duration,
+           cached.durationKey == durationKey,
            cached.lyrics == lyrics {
             return cached.line
         }
         let source = mode == .english ? Self.englishLine(in: lyrics, at: index) : lyrics.lines[index]
         let line = Self.lineWithEstimatedTiming(source, in: lyrics, at: index, duration: duration)
-        preparedLine = (lyrics, index, mode, duration, line)
+        preparedLine = (lyrics, index, mode, durationKey, line)
         return line
     }
 
@@ -228,10 +232,13 @@ final class MenuBarController: NSObject, NSPopoverDelegate {
         }
         let trackEnd = duration.isFinite && duration > line.time ? duration : nil
         let limit = min(next ?? .infinity, trackEnd ?? .infinity)
-        let end = min(limit, sourceEnd ?? next ?? (start + 4))
-        guard end > start else {
-            return LyricLine(time: line.time, text: line.text, translation: line.translation, transliteration: line.transliteration)
-        }
+        let candidateEnd = min(limit, sourceEnd ?? next ?? (start + 4))
+        // A limit at or before the first word (overlapping lines, or a
+        // track shorter than the timings) must not discard the words:
+        // with no words the title loses its sweep and shows the whole
+        // line as already sung. Keep a minimal valid window instead;
+        // line selection cuts the line off at the next line regardless.
+        let end = candidateEnd > start ? candidateEnd : start + 0.01
 
         let weights = tokens.map { max(1, $0.count) }
         let total = weights.reduce(0, +)
@@ -243,6 +250,34 @@ final class MenuBarController: NSObject, NSPopoverDelegate {
             return LyricWord(text: token, start: wordStart, end: wordEnd)
         }
         return LyricLine(time: line.time, text: line.text, words: words, translation: line.translation, transliteration: line.transliteration)
+    }
+
+    /// Longest empty-line break that still keeps the completed previous
+    /// line on screen instead of blanking the title. Matches the
+    /// full-screen interlude threshold for empty LRC rows.
+    static let retainedEmptyGapLimit: TimeInterval = 3
+
+    /// Line to show at `position`, or nil to show the compact launcher.
+    /// Empty synced lines mark instrumental breaks: a short break keeps
+    /// the completed previous line (blanking it for a breath between
+    /// lines made the lyric vanish and the status item collapse and
+    /// re-expand), while a long break shows the compact launcher. The
+    /// whole-break decision is taken at the start of the empty run so
+    /// the title cannot flip mid-break as a poll arrives.
+    static func presentationLineIndex(in lyrics: LyricsDocument, at position: TimeInterval) -> Int? {
+        guard let raw = lyrics.lineIndex(at: position) else { return nil }
+        func isBlank(_ index: Int) -> Bool {
+            lyrics.lines[index].text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        }
+        guard isBlank(raw) else { return raw }
+        var runStart = raw
+        while runStart > 0, isBlank(runStart - 1) { runStart -= 1 }
+        guard let previous = (0..<runStart).reversed().first(where: { !isBlank($0) }) else { return nil }
+        let next = lyrics.lines.indices.first { $0 > raw && !isBlank($0) }
+        if let next, lyrics.lines[next].time - lyrics.lines[runStart].time >= retainedEmptyGapLimit {
+            return nil
+        }
+        return previous
     }
 
     static func englishLine(in lyrics: LyricsDocument, at index: Int) -> LyricLine {
