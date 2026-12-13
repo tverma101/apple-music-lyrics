@@ -206,6 +206,33 @@ final class LRCLibLyricsProviderTests: XCTestCase {
         XCTAssertGreaterThan(recorder.requests.count, callsAfterFill, "oldest track should have been evicted")
     }
 
+    func testRefetchedTrackAfterExpiryIsNewestForEviction() async {
+        let clock = Clock()
+        let recorder = FetchRecorder { request in
+            request.url?.path == "/api/get" ? (Data("{}".utf8), 404) : (Data("[]".utf8), 200)
+        }
+        let provider = LRCLibLyricsProvider(fetch: recorder.fetch, now: { clock.date }, sleep: { _ in })
+        func track(_ index: Int) -> TrackInfo {
+            TrackInfo(
+                title: "Song \(index)", artist: "Artist", album: "",
+                duration: 200, position: 0, state: .playing
+            )
+        }
+        _ = await provider.lyrics(for: track(0))
+        clock.date.addTimeInterval(LRCLibLyricsProvider.negativeCacheLifetime + 1)
+        let limit = LRCLibLyricsProvider.maximumCachedTracks
+        for index in 1..<limit {
+            _ = await provider.lyrics(for: track(index))
+        }
+        // Track 0 expired and is fetched again: it must become the newest
+        // entry, not keep its original, oldest eviction slot.
+        _ = await provider.lyrics(for: track(0))
+        _ = await provider.lyrics(for: track(limit))
+        let calls = recorder.requests.count
+        _ = await provider.lyrics(for: track(0))
+        XCTAssertEqual(recorder.requests.count, calls, "re-stored track should not be evicted first")
+    }
+
     func testSearchVariants() {
         XCTAssertEqual(LRCLibLyricsProvider.strippedTitle("Rather Be (feat. Jess Glynne)"), "Rather Be")
         XCTAssertEqual(LRCLibLyricsProvider.strippedTitle("You(th) [Demo]"), "You")

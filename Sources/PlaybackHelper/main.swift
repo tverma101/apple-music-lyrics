@@ -23,13 +23,16 @@ private let script = NSAppleScript(source: """
         return {name of t, artist of t, album of t, playbackState as text, duration of t, player position}
     end tell
     """)
+// Returns the track identity alongside the path so a skip between this
+// script and the main sample cannot file one track's path under another.
 private let locationScript = NSAppleScript(source: """
     tell application "Music"
         set t to current track
+        set p to ""
         if class of t is file track then
-            return POSIX path of (location of t)
+            set p to POSIX path of (location of t)
         end if
-        return ""
+        return {name of t, artist of t, album of t, duration of t, p}
     end tell
     """)
 private let encoder = JSONEncoder()
@@ -40,19 +43,27 @@ private let encoder = JSONEncoder()
 private var cachedTrackKey: String?
 private var cachedLocalPath: String?
 
+private func trackKey(title: String, artist: String, album: String, duration: Double) -> String {
+    "\(title)\u{1F}\(artist)\u{1F}\(album)\u{1F}\(duration)"
+}
+
 private func localAudioPath(title: String, artist: String, album: String, duration: Double) -> String? {
-    let key = "\(title)\u{1F}\(artist)\u{1F}\(album)\u{1F}\(duration)"
-    if key != cachedTrackKey {
-        cachedTrackKey = key
-        cachedLocalPath = nil
-        if let locationScript {
-            var errorInfo: NSDictionary?
-            let result = locationScript.executeAndReturnError(&errorInfo)
-            if errorInfo == nil {
-                cachedLocalPath = result.stringValue.flatMap { $0.hasPrefix("/") ? $0 : nil }
-            }
-        }
-    }
+    let key = trackKey(title: title, artist: artist, album: album, duration: duration)
+    guard key != cachedTrackKey else { return cachedLocalPath }
+    guard let locationScript else { return nil }
+    var errorInfo: NSDictionary?
+    let result = locationScript.executeAndReturnError(&errorInfo)
+    // On failure, or if the track changed in between, answer nothing and
+    // ask again on the next sample instead of caching a wrong answer.
+    guard errorInfo == nil,
+          let name = result.atIndex(1)?.stringValue,
+          let trackArtist = result.atIndex(2)?.stringValue,
+          let trackAlbum = result.atIndex(3)?.stringValue,
+          let trackDuration = result.atIndex(4)?.doubleValue,
+          trackKey(title: name, artist: trackArtist, album: trackAlbum, duration: trackDuration) == key
+    else { return nil }
+    cachedTrackKey = key
+    cachedLocalPath = result.atIndex(5)?.stringValue.flatMap { $0.hasPrefix("/") ? $0 : nil }
     return cachedLocalPath
 }
 

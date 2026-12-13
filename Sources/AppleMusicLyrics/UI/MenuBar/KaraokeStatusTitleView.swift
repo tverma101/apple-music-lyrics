@@ -27,6 +27,7 @@ final class KaraokeStatusTitleView: NSView {
     /// full-screen lyrics clock, instead of snapping to the polled position.
     static let smoothCorrectionFactor: Double = 0.08
     private static let smoothCorrectionLimit: TimeInterval = 0.25
+    private static let reanchorThreshold: TimeInterval = 0.04
     private static let entranceDuration: TimeInterval = 0.18
     private let font = NSFont.menuBarFont(ofSize: 13)
     private let textLayer = CATextLayer()
@@ -43,6 +44,9 @@ final class KaraokeStatusTitleView: NSView {
     private var basePosition: TimeInterval = 0
     private var sampledAt: CFTimeInterval = 0
     private var pendingEntrance = false
+    /// Song position and media time the running animations were built
+    /// from; they advance on this timeline until the next layout.
+    private var animationAnchor: (position: TimeInterval, time: CFTimeInterval)?
     private var activeColor = AppPreferences.menuBarLyricsActiveColor
     private var inactiveColor = AppPreferences.menuBarLyricsInactiveColor
 
@@ -88,6 +92,12 @@ final class KaraokeStatusTitleView: NSView {
         case .smooth:
             basePosition = position(at: now) + error * Self.smoothCorrectionFactor
             sampledAt = now
+            // The running animations keep their own timeline, so re-anchor
+            // them once the corrected clock has drifted far enough to see.
+            if isPlaying, let anchor = animationAnchor,
+               abs(position(at: now) - (anchor.position + (now - anchor.time))) > Self.reanchorThreshold {
+                clockChanged = true
+            }
         case .none:
             break
         }
@@ -139,6 +149,7 @@ final class KaraokeStatusTitleView: NSView {
         trackKey = nil
         layoutInfo = nil
         pendingEntrance = false
+        animationAnchor = nil
     }
 
     func reloadColors() {
@@ -251,6 +262,7 @@ final class KaraokeStatusTitleView: NSView {
         laidOutSize = bounds.size
         let size = layoutInfo.size
         let position = position(at: now)
+        animationAnchor = (position, now)
         let padding = Self.padding
         let rtl = layoutInfo.rightToLeft
         let availableWidth = max(0, bounds.width - padding * 2)
@@ -347,7 +359,7 @@ final class KaraokeStatusTitleView: NSView {
     /// small drift is smoothed and only large errors snap.
     static func clockCorrection(error: TimeInterval, isPlaying: Bool, mustSnap: Bool) -> ClockCorrection {
         if mustSnap { return .snap }
-        guard isPlaying else { return error == 0 ? .none : .snap }
+        guard isPlaying else { return abs(error) < 0.001 ? .none : .snap }
         let magnitude = abs(error)
         if magnitude < 0.001 { return .none }
         return magnitude < smoothCorrectionLimit ? .smooth : .snap

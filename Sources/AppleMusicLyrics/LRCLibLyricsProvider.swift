@@ -306,6 +306,7 @@ final class LRCLibLyricsProvider: @unchecked Sendable {
         guard let entry = cache[key] else { return nil }
         if let expiry = entry.expiresAt, expiry <= now() {
             cache[key] = nil
+            cacheOrder.removeAll { $0 == key }
             return nil
         }
         return entry
@@ -314,7 +315,10 @@ final class LRCLibLyricsProvider: @unchecked Sendable {
     private func store(_ entry: CacheEntry, for key: String) {
         lock.lock()
         defer { lock.unlock() }
-        if cache[key] == nil, !cacheOrder.contains(key) {
+        if cache[key] == nil {
+            // A new or re-stored entry is the newest, even if an expired
+            // entry for the same track left its key behind.
+            cacheOrder.removeAll { $0 == key }
             cacheOrder.append(key)
         }
         cache[key] = entry
