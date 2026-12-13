@@ -316,9 +316,7 @@ final class LyricsColumnView: NSView {
         return animation
     }
 
-    static var reduceMotionEnabled: Bool {
-        NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
-    }
+    static var reduceMotionEnabled: Bool { MotionPreference.reduceMotion }
 
     /// Whether the reader is browsing away from the sung line. Ending a
     /// manual scroll keeps `isUserScrolling` set until the return spring

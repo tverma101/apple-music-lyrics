@@ -4,6 +4,18 @@ import XCTest
 
 @MainActor
 final class LyricsColumnTests: XCTestCase {
+    // These tests exercise the animated paths; CI runners may report
+    // Reduce Motion as on, which would take the non-animated paths.
+    nonisolated override func setUp() {
+        super.setUp()
+        MotionPreference.override = false
+    }
+
+    nonisolated override func tearDown() {
+        MotionPreference.override = nil
+        super.tearDown()
+    }
+
     private func state(_ items: [LyricDisplayItem], active: Int?) -> LyricsColumnState {
         LyricsColumnState(
             items: items, activeIndex: active, isSynced: true, isUserScrolling: false,

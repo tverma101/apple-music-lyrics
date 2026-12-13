@@ -359,7 +359,7 @@ final class KaraokeLineNSView: SongClockView {
             // is flipped, so up is negative y. With Reduce Motion the
             // lift, glow and swell are dropped; the sweep still shows
             // where the singer is.
-            let reduceMotion = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
+            let reduceMotion = MotionPreference.reduceMotion
             if !reduceMotion {
                 let rise = CABasicAnimation(keyPath: "transform.translation.y")
                 rise.fromValue = 0
@@ -509,7 +509,7 @@ final class InterludeDotsNSView: SongClockView {
         }
         // With Reduce Motion the dots still fill and fade, without the
         // breathing and swelling scale.
-        if !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
+        if !MotionPreference.reduceMotion {
             let breathe = CAKeyframeAnimation(keyPath: "transform.scale")
             breathe.values = scales
             group.add(Self.timed(breathe, start: content.start, duration: length), forKey: "breathe")

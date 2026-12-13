@@ -694,7 +694,7 @@ final class ImmersiveLyricsModel: ObservableObject {
             scrollReturnWork = nil
             return
         }
-        if animated && !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
+        if animated && !MotionPreference.reduceMotion {
             // Clear only the offset here. Both values in one animation
             // block reach the column as their final state (offset 0, not
             // scrolling), so far rows would be hidden and released while

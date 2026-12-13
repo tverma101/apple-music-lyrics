@@ -8,6 +8,18 @@ import XCTest
 /// at once while absorbing small drift without stepping.
 @MainActor
 final class ImmersiveHighlighterAnimationTests: XCTestCase {
+    // These tests exercise the animated paths; CI runners may report
+    // Reduce Motion as on, which would take the non-animated paths.
+    nonisolated override func setUp() {
+        super.setUp()
+        MotionPreference.override = false
+    }
+
+    nonisolated override func tearDown() {
+        MotionPreference.override = nil
+        super.tearDown()
+    }
+
     private func state(
         isUserScrolling: Bool = false, manualScrollOffset: CGFloat = 0, fontSize: CGFloat = 36
     ) -> LyricsColumnState {
