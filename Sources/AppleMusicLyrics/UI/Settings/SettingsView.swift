@@ -553,22 +553,28 @@ private struct DiagnosticsSettingsPane: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 18) {
             SettingsCard(title: L("软件更新", "Software Update")) {
-                HStack {
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text("Apple Music Lyrics")
-                            .font(.system(size: 13, weight: .semibold))
-                        Text(
-                            L("版本 ", "Version ")
-                                + (Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "Dev")
-                        )
+                VStack(alignment: .leading, spacing: 6) {
+                    HStack {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("Apple Music Lyrics")
+                                .font(.system(size: 13, weight: .semibold))
+                            Text(
+                                L("版本 ", "Version ")
+                                    + (Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "Dev")
+                            )
+                            .font(.system(size: 11))
+                            .foregroundStyle(.secondary)
+                        }
+                        Spacer()
+                        Button(state.isCheckingForUpdates ? L("正在检查…", "Checking…") : L("检查更新", "Check for Updates")) {
+                            state.onCheckForUpdates?()
+                        }
+                        .disabled(state.isCheckingForUpdates)
+                    }
+                    Text(L("仅检查并打开此分支的 GitHub 发布页面，不会在应用内安装更新。", "Checks this fork's GitHub Releases and opens the release page. Does not install updates in the app."))
                         .font(.system(size: 11))
                         .foregroundStyle(.secondary)
-                    }
-                    Spacer()
-                    Button(state.isCheckingForUpdates ? L("正在检查…", "Checking…") : L("检查更新", "Check for Updates")) {
-                        state.onCheckForUpdates?()
-                    }
-                    .disabled(state.isCheckingForUpdates)
+                        .fixedSize(horizontal: false, vertical: true)
                 }
             }
 

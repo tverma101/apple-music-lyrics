@@ -34,7 +34,7 @@ https://github.com/user-attachments/assets/0540ded7-f40e-46ad-a44f-2382c24b169a
 - 全屏播放器支持音量、静音和 AirPlay 控制
 - macOS 13 及更高版本支持登录时打开
 - 将当前歌词导出为 LRC（逐行/逐字）、SRT 或纯文本，可选包含翻译和音译
-- 每日自动检查此分支的 GitHub Releases，也可从菜单手动检查。发布新的正式版本后可选择「安装并重启」
+- 每日自动检查此分支的 GitHub Releases，也可从菜单手动检查。发布新的正式版本后可选择「查看发布页面」，应用不会自动下载安装
 - 切换歌曲后自动重新扫描歌词缓存
 - 无第三方 Swift 包、无数据分析、不会提取账户令牌；Rust 后端使用 quick-xml 和 rusqlite。可选 LRCLIB 缺失歌词查询默认关闭
 
@@ -101,8 +101,9 @@ ditto "dist/Apple Music Lyrics.app" "/Applications/Apple Music Lyrics.app"
 
 发布版本使用 ad-hoc 签名且尚未经过 Apple 公证，因此从浏览器下载后，macOS
 可能提示应用“无法验证”或“已损坏”。请先确认应用来自
-[此分支的 GitHub Releases](https://github.com/tverma101/apple-music-lyrics/releases)，
-然后按以下步骤操作：
+[此分支的 GitHub Releases](https://github.com/tverma101/apple-music-lyrics/releases)。
+发布位置和附带的校验和不能独立证明发布者身份，建议审查源码后本地构建。
+如果您已独立确认该下载文件可信并选择继续，macOS 提供以下手动选项：
 
 1. 尝试打开一次 `Apple Music Lyrics.app`，并关闭系统弹出的警告。
 2. 打开“**系统设置 > 隐私与安全性**”。
@@ -115,8 +116,11 @@ ditto "dist/Apple Music Lyrics.app" "/Applications/Apple Music Lyrics.app"
 完成后应用应能正常启动。重新下载或更新应用后，可能需要再次执行上述操作。
 
 如果没有出现“仍要打开”，或应用仍然无法启动，请从源码本地构建，而不要禁用
-macOS 安全检查。发布文件的校验和用于验证下载文件的完整性，不能代替 Developer
-ID 签名和 Apple 公证。
+macOS 安全检查。同一 GitHub Release 提供的 SHA-256 校验和可检测下载损坏或不一致，
+但不能独立验证发布者身份。此分支尚未固定发布者签名身份或更新签名公钥，因此应用
+仅检查新版本并打开 GitHub 发布页面供审查，不会自动下载或安装更新。如果需要验证
+发布者身份，建议审查并从源码本地构建。Developer ID 签名、Apple 公证和可验证的
+更新签名是不同的安全措施；请勿对不信任的应用绕过 macOS 安全检查。
 
 ## 自动发布
 

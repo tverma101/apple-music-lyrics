@@ -38,7 +38,7 @@ https://github.com/user-attachments/assets/0540ded7-f40e-46ad-a44f-2382c24b169a
 - Full-screen player with volume, mute, and AirPlay controls
 - Open at Login on macOS 13 and later
 - Export the current lyrics as LRC (line- or word-timed), SRT, or plain text, optionally with translations and transliterations
-- Automatic daily and manual update checks against this fork’s GitHub Releases, with an Install and Relaunch option when a newer stable release is published
+- Automatic daily and manual update checks against this fork’s GitHub Releases, with a View Release Page option when a newer stable release is published (no in-app download or installation)
 - Automatic cache rescanning after track changes
 - No third-party Swift packages, analytics, or account-token extraction; the Rust backend uses quick-xml and rusqlite. Optional LRCLIB fallback lookups are off by default
 
@@ -117,8 +117,11 @@ ditto "dist/Apple Music Lyrics.app" "/Applications/Apple Music Lyrics.app"
 Release builds use ad-hoc signing and are not yet notarized by Apple. After a
 browser download, macOS may report that the app cannot be verified or is
 damaged. First confirm that the app came from
-[this fork's GitHub Releases](https://github.com/tverma101/apple-music-lyrics/releases),
-then follow these steps:
+[this fork's GitHub Releases](https://github.com/tverma101/apple-music-lyrics/releases).
+Neither the release location nor the supplied checksum independently proves the
+publisher's identity. Prefer building reviewed source locally. If you have
+independently established trust in the exact artifact and choose to proceed,
+macOS provides the following manual option:
 
 1. Try to open `Apple Music Lyrics.app` once and dismiss the warning.
 2. Open **System Settings > Privacy & Security**.
@@ -134,8 +137,15 @@ require the same confirmation again.
 
 If **Open Anyway** does not appear or the app still will not open, build the
 application locally from source rather than disabling macOS security checks.
-The release checksum verifies the downloaded artifact's integrity; it does not
-replace Developer ID signing and notarization.
+The SHA-256 checksum supplied in the same GitHub release can detect corruption
+or inconsistent downloads; it does not independently authenticate the
+publisher. This fork does not have a pinned publisher signing identity or
+update-signing key, so the app only checks for newer releases and opens the
+release page for review. It does not automatically download or install updates.
+Prefer a locally built, reviewed source revision when publisher identity
+matters. Developer ID signing, notarization and authenticated update signatures
+are separate requirements; do not override macOS security checks for an artifact
+you do not trust.
 
 ## Releases
 

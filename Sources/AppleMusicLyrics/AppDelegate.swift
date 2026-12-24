@@ -239,29 +239,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         alert.alertStyle = .informational
         alert.messageText = L("发现新版本 \(update.version)", "New Version \(update.version) Available")
         alert.informativeText = L(
-            "应用会从 GitHub 下载并验证更新，然后安装新版并重新打开。",
-            "The app will download and verify the update from GitHub, then install it and reopen."
+            "此分支尚未配置可独立验证发布者身份的更新签名。应用只会打开 GitHub 发布页面，不会自动下载安装或替换应用。请自行审查发布内容。",
+            "This fork does not yet have independently authenticated update signing. The app can open the GitHub release page for your review, but will not download, install, or replace itself."
         )
-        alert.addButton(withTitle: L("安装并重启", "Install and Relaunch"))
+        alert.addButton(withTitle: L("查看发布页面", "View Release Page"))
         alert.addButton(withTitle: L("稍后", "Later"))
-        if alert.runModal() == .alertFirstButtonReturn { install(update) }
-    }
-
-    private func install(_ update: AppUpdate) {
-        uiState.isCheckingForUpdates = true
-        updateTask = Task { [weak self, updateService] in
-            do {
-                try await UpdateInstaller().install(version: update.version) { directory in
-                    try await updateService.download(update, to: directory)
-                }
-                NSApp.terminate(nil)
-            } catch {
-                guard !Task.isCancelled else { return }
-                guard let self else { return }
-                self.updateTask = nil
-                self.uiState.isCheckingForUpdates = false
-                self.logger.warning("Update failed: \(error.localizedDescription)")
-                self.presentMessage(title: L("安装更新失败", "Installation Failed"), message: error.localizedDescription)
+        if alert.runModal() == .alertFirstButtonReturn {
+            if !NSWorkspace.shared.open(update.releasePageURL) {
+                presentMessage(
+                    title: L("无法打开发布页面", "Unable to Open Release Page"),
+                    message: update.releasePageURL.absoluteString
+                )
             }
         }
     }
