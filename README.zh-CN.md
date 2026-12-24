@@ -5,7 +5,11 @@
 一款非官方的 macOS 菜单栏应用，用于显示 Music.app 当前歌曲的同步歌词。
 应用优先读取 Apple Music 已有的本地缓存；可选的 LRCLIB 备用查询默认关闭。
 
-## 演示
+这是 [Takpap/apple-music-lyrics](https://github.com/Takpap/apple-music-lyrics) 的独立分支。
+此分支新增了 Rust 歌词后端、本地 LRC 支持、可选的 LRCLIB 查询和沉浸式歌词控件。
+原始应用归功于上游项目。
+
+## 上游演示
 
 https://github.com/user-attachments/assets/0540ded7-f40e-46ad-a44f-2382c24b169a
 
@@ -30,9 +34,9 @@ https://github.com/user-attachments/assets/0540ded7-f40e-46ad-a44f-2382c24b169a
 - 全屏播放器支持音量、静音和 AirPlay 控制
 - macOS 13 及更高版本支持登录时打开
 - 将当前歌词导出为 LRC（逐行/逐字）、SRT 或纯文本，可选包含翻译和音译
-- 通过 GitHub Releases 每日自动检查更新，也可从菜单手动检查。发现新版后可选择「安装并重启」
+- 每日自动检查此分支的 GitHub Releases，也可从菜单手动检查。发布新的正式版本后可选择「安装并重启」
 - 切换歌曲后自动重新扫描歌词缓存
-- 无第三方依赖、无数据分析、不会提取账户令牌；可选 LRCLIB 缺失歌词查询默认关闭
+- 无第三方 Swift 包、无数据分析、不会提取账户令牌；Rust 后端使用 quick-xml 和 rusqlite。可选 LRCLIB 缺失歌词查询默认关闭
 
 Apple Music 提供带时间信息的 `<span>` 元素，一个 span 可能包含一个或多个
 字符。当 span 包含多个字符时，应用会在其时间范围内插值显示高亮进度；Apple
@@ -70,7 +74,7 @@ Music.app --AppleScript--> 歌曲信息和播放位置
 中的 `<歌手> - <歌名>.lrc`。匹配的 Apple 缓存歌词可补充缺失的翻译和音译，
 同时保留本地歌词原文和时间戳。编辑与音乐文件同目录的歌词后，可点击「刷新」。
 
-从源码构建还需要 Swift 5.9 或 Xcode 15 及更高版本，以及带 Cargo 的稳定版 Rust 工具链。
+从源码构建需要 Xcode 26 或更高版本（macOS 26 SDK），以及带 Cargo 的稳定版 Rust 工具链。
 
 ## 构建和运行
 
@@ -96,8 +100,9 @@ ditto "dist/Apple Music Lyrics.app" "/Applications/Apple Music Lyrics.app"
 ### 无法打开下载的应用
 
 发布版本使用 ad-hoc 签名且尚未经过 Apple 公证，因此从浏览器下载后，macOS
-可能提示应用“无法验证”或“已损坏”。请先确认应用来自本项目的官方 GitHub
-Release，然后按以下步骤操作：
+可能提示应用“无法验证”或“已损坏”。请先确认应用来自
+[此分支的 GitHub Releases](https://github.com/tverma101/apple-music-lyrics/releases)，
+然后按以下步骤操作：
 
 1. 尝试打开一次 `Apple Music Lyrics.app`，并关闭系统弹出的警告。
 2. 打开“**系统设置 > 隐私与安全性**”。
@@ -109,26 +114,14 @@ Release，然后按以下步骤操作：
 
 完成后应用应能正常启动。重新下载或更新应用后，可能需要再次执行上述操作。
 
-如果没有出现“仍要打开”，或应用仍然无法启动，可以在终端中移除下载隔离属性
-并重新打开：
-
-```bash
-xattr -dr com.apple.quarantine "/Applications/Apple Music Lyrics.app"
-open "/Applications/Apple Music Lyrics.app"
-```
-
-如果仍然无法打开，可以清除应用包的全部扩展属性：
-
-```bash
-xattr -cr "/Applications/Apple Music Lyrics.app"
-```
-
-也可以在 Finder 中右键应用并选择“打开”。不要对来源不明的应用执行上述终端
-命令。
+如果没有出现“仍要打开”，或应用仍然无法启动，请从源码本地构建，而不要禁用
+macOS 安全检查。发布文件的校验和用于验证下载文件的完整性，不能代替 Developer
+ID 签名和 Apple 公证。
 
 ## 自动发布
 
-推送符合语义化版本格式的 Tag 后，GitHub Actions 会自动执行发布工作流：
+此分支的维护者可以发布独立版本。推送符合语义化版本格式的 Tag 后，
+GitHub Actions 会自动执行发布工作流：
 
 ```bash
 git tag -a v1.0.0 -m "Release v1.0.0"

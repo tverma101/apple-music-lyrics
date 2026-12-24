@@ -58,9 +58,9 @@ enum UpdateServiceError: LocalizedError, Equatable {
 }
 
 final class UpdateService: @unchecked Sendable {
-    private static let repositoryPath = "/Takpap/apple-music-lyrics"
+    private static let repository = "tverma101/apple-music-lyrics"
     static let latestReleaseURL = URL(
-        string: "https://api.github.com/repos/Takpap/apple-music-lyrics/releases/latest"
+        string: "https://api.github.com/repos/\(repository)/releases/latest"
     )!
 
     private let session: URLSession
@@ -82,6 +82,9 @@ final class UpdateService: @unchecked Sendable {
         request.setValue("application/vnd.github+json", forHTTPHeaderField: "Accept")
 
         let (data, response) = try await session.data(for: request)
+        // GitHub returns 404 before this public repository has a stable release.
+        // Never fall back to the upstream project's installers.
+        if (response as? HTTPURLResponse)?.statusCode == 404 { return nil }
         try Self.validate(response)
         return try availableUpdate(from: data)
     }
@@ -189,7 +192,7 @@ final class UpdateService: @unchecked Sendable {
 
     private static func isTrustedAssetURL(_ url: URL, version: SemanticVersion, name: String) -> Bool {
         isTrustedReleaseURL(url)
-            && url.path == "\(repositoryPath)/releases/download/v\(version)/\(name)"
+            && url.path == "/\(repository)/releases/download/v\(version)/\(name)"
     }
 }
 

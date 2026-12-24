@@ -57,7 +57,7 @@ final class LRCLibLyricsProviderTests: XCTestCase {
         XCTAssertEqual(recorder.paths, ["/api/get"])
 
         let request = recorder.requests[0]
-        XCTAssertEqual(request.value(forHTTPHeaderField: "User-Agent"), "AppleMusicLyrics (https://github.com/Takpap/apple-music-lyrics)")
+        XCTAssertEqual(request.value(forHTTPHeaderField: "User-Agent"), "AppleMusicLyrics (https://github.com/tverma101/apple-music-lyrics)")
         XCTAssertEqual(request.timeoutInterval, 8)
         let query = request.url?.query ?? ""
         XCTAssertTrue(query.contains("track_name=Song%20%26%20Co"), query)

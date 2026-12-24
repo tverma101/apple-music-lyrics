@@ -6,7 +6,7 @@ final class LRCLibLyricsProvider: @unchecked Sendable {
     typealias Fetch = @Sendable (URLRequest) async throws -> (Data, Int)
 
     static let source = "LRCLIB"
-    static let userAgent = "AppleMusicLyrics (https://github.com/Takpap/apple-music-lyrics)"
+    static let userAgent = "AppleMusicLyrics (https://github.com/tverma101/apple-music-lyrics)"
     static let maximumDurationDifference: TimeInterval = 4
     static let negativeCacheLifetime: TimeInterval = 10 * 60
     static let failureCacheLifetime: TimeInterval = 60

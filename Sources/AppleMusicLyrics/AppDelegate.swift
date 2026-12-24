@@ -213,8 +213,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                     }
                 } else if manual {
                     self.presentMessage(
-                        title: L("已是最新版本", "Up to Date"),
-                        message: L("当前安装的 Apple Music Lyrics 已是最新版本。", "You are running the latest version of Apple Music Lyrics.")
+                        title: L("暂无更新", "No Update Available"),
+                        message: L("此分支暂无更新的正式发布版本。", "No newer stable release is available from this fork.")
                     )
                 }
             } catch {
