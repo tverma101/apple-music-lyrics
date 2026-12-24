@@ -6,7 +6,12 @@ An unofficial macOS menu bar app that displays synchronized lyrics for the
 current track in Music.app. It reads Apple Music's existing on-disk cache and
 can optionally look up missing lyrics on LRCLIB.
 
-## Demo
+This is an independent fork of [Takpap/apple-music-lyrics](https://github.com/Takpap/apple-music-lyrics).
+Its additions include a Rust lyrics backend, local LRC support, optional LRCLIB
+lookups, and immersive lyrics controls. Upstream retains credit for the original
+application.
+
+## Upstream demo
 
 https://github.com/user-attachments/assets/0540ded7-f40e-46ad-a44f-2382c24b169a
 
@@ -33,9 +38,9 @@ https://github.com/user-attachments/assets/0540ded7-f40e-46ad-a44f-2382c24b169a
 - Full-screen player with volume, mute, and AirPlay controls
 - Open at Login on macOS 13 and later
 - Export the current lyrics as LRC (line- or word-timed), SRT, or plain text, optionally with translations and transliterations
-- Automatic daily and manual update checks through GitHub Releases, with an Install and Relaunch option
+- Automatic daily and manual update checks against this fork’s GitHub Releases, with an Install and Relaunch option when a newer stable release is published
 - Automatic cache rescanning after track changes
-- No third-party packages, analytics, or account-token extraction; optional LRCLIB fallback lookups are off by default
+- No third-party Swift packages, analytics, or account-token extraction; the Rust backend uses quick-xml and rusqlite. Optional LRCLIB fallback lookups are off by default
 
 Apple Music supplies timed `<span>` elements that may contain one or more
 characters. Highlighting inside a multi-character span is interpolated by this
@@ -80,7 +85,8 @@ Matching cached Apple lyrics can fill missing translations and pronunciation
 without changing your lyric text or timestamps. Use **Refresh** after editing an
 LRC next to an audio file.
 
-Building from source requires Swift 5.9 or Xcode 15 or later and a stable Rust toolchain with Cargo.
+Building from source requires Xcode 26 or later (the macOS 26 SDK) and a
+stable Rust toolchain with Cargo.
 The app links the Rust lyrics backend into the main executable. The backend handles Apple Music
 cache reads, lyrics parsing, matching, and export. Music.app automation and the macOS
 translation framework are integrated through Swift.
@@ -110,8 +116,9 @@ ditto "dist/Apple Music Lyrics.app" "/Applications/Apple Music Lyrics.app"
 
 Release builds use ad-hoc signing and are not yet notarized by Apple. After a
 browser download, macOS may report that the app cannot be verified or is
-damaged. First confirm that the app came from this project's official GitHub
-Release, then follow these steps:
+damaged. First confirm that the app came from
+[this fork's GitHub Releases](https://github.com/tverma101/apple-music-lyrics/releases),
+then follow these steps:
 
 1. Try to open `Apple Music Lyrics.app` once and dismiss the warning.
 2. Open **System Settings > Privacy & Security**.
@@ -125,27 +132,15 @@ Release, then follow these steps:
 The app should open normally afterward. A newly downloaded or updated build may
 require the same confirmation again.
 
-If **Open Anyway** does not appear or the app still will not open, remove its
-quarantine attribute in Terminal and try again:
-
-```bash
-xattr -dr com.apple.quarantine "/Applications/Apple Music Lyrics.app"
-open "/Applications/Apple Music Lyrics.app"
-```
-
-If it still will not open, clear all extended attributes from the app bundle:
-
-```bash
-xattr -cr "/Applications/Apple Music Lyrics.app"
-```
-
-You can also Control-click the app in Finder and choose **Open**. Do not run the
-Terminal commands above on an app obtained from an untrusted source.
+If **Open Anyway** does not appear or the app still will not open, build the
+application locally from source rather than disabling macOS security checks.
+The release checksum verifies the downloaded artifact's integrity; it does not
+replace Developer ID signing and notarization.
 
 ## Releases
 
-Pushing a semantic-version tag automatically runs the GitHub Actions release
-workflow:
+Maintainers of this fork can publish their own releases. Pushing a
+semantic-version tag automatically runs the GitHub Actions release workflow:
 
 ```bash
 git tag -a v1.0.0 -m "Release v1.0.0"
@@ -279,8 +274,8 @@ scripts/create-release-artifacts.sh      Universal ZIP and DMG creation
 
 - Apple does not provide lyrics content through a supported public MusicKit API.
 - The private cache schema and JSON fields may change without notice.
-- Lyrics cannot appear until Music.app has downloaded the matching response.
-- A cache miss is not automatically fetched by this app; it only rescans locally.
+- Apple Music cache lyrics cannot appear until Music.app has downloaded the matching response.
+- By default, a cache miss only triggers local rescans; the optional LRCLIB lookup can be enabled in Settings.
 - Status bar items cannot use the application-menu area to the left of a MacBook notch.
 - The app bundle is ad-hoc signed for local use, not notarized for distribution.
 

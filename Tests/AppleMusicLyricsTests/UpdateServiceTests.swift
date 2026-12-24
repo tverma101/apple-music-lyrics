@@ -17,6 +17,10 @@ final class UpdateServiceTests: XCTestCase {
 
         XCTAssertEqual(update.version, SemanticVersion("1.6.0"))
         XCTAssertEqual(update.assetName, "Apple-Music-Lyrics-1.6.0-macos-universal.dmg")
+        XCTAssertEqual(
+            update.downloadURL.absoluteString,
+            "https://github.com/tverma101/apple-music-lyrics/releases/download/v1.6.0/Apple-Music-Lyrics-1.6.0-macos-universal.dmg"
+        )
         XCTAssertEqual(update.checksumURL.lastPathComponent, "SHA256SUMS.txt")
     }
 
@@ -53,6 +57,30 @@ final class UpdateServiceTests: XCTestCase {
         }
     }
 
+    func testRejectsDownloadFromUpstreamRepository() throws {
+        let service = UpdateService(currentVersion: "1.5.1")
+        let data = releaseJSON(
+            tag: "v1.6.0",
+            downloadBaseURL: "https://github.com/Takpap/apple-music-lyrics/releases/download/v1.6.0"
+        )
+
+        XCTAssertThrowsError(try service.availableUpdate(from: data)) { error in
+            XCTAssertEqual(error as? UpdateServiceError, .downloadUnavailable)
+        }
+    }
+
+    func testNoPublishedReleaseIsNotAnUpdateFailure() async throws {
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.protocolClasses = [NoPublishedReleaseProtocol.self]
+        let session = URLSession(configuration: configuration)
+        defer { session.invalidateAndCancel() }
+
+        let service = UpdateService(session: session, currentVersion: "1.5.1")
+        let update = try await service.checkForUpdate()
+
+        XCTAssertNil(update)
+    }
+
     func testParsesChecksumForExactAssetName() {
         let expected = String(repeating: "a", count: 64)
         let contents = """
@@ -76,11 +104,11 @@ final class UpdateServiceTests: XCTestCase {
         downloadBaseURL: String? = nil
     ) -> Data {
         let baseURL = downloadBaseURL
-            ?? "https://github.com/Takpap/apple-music-lyrics/releases/download/\(tag)"
+            ?? "https://github.com/tverma101/apple-music-lyrics/releases/download/\(tag)"
         let version = String(tag.drop(while: { $0 == "v" }))
         let object: [String: Any] = [
             "tag_name": tag,
-            "html_url": "https://github.com/Takpap/apple-music-lyrics/releases/tag/\(tag)",
+            "html_url": "https://github.com/tverma101/apple-music-lyrics/releases/tag/\(tag)",
             "draft": false,
             "prerelease": prerelease,
             "assets": [
@@ -100,4 +128,28 @@ final class UpdateServiceTests: XCTestCase {
         ]
         return try! JSONSerialization.data(withJSONObject: object)
     }
+}
+
+// Exercise the actual update-check request without consulting GitHub.
+private final class NoPublishedReleaseProtocol: URLProtocol {
+    override class func canInit(with request: URLRequest) -> Bool { true }
+    override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+
+    override func startLoading() {
+        XCTAssertEqual(
+            request.url?.absoluteString,
+            "https://api.github.com/repos/tverma101/apple-music-lyrics/releases/latest"
+        )
+        let response = HTTPURLResponse(
+            url: request.url!,
+            statusCode: 404,
+            httpVersion: nil,
+            headerFields: ["Content-Type": "application/json"]
+        )!
+        client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+        client?.urlProtocol(self, didLoad: Data(#"{"message":"Not Found"}"#.utf8))
+        client?.urlProtocolDidFinishLoading(self)
+    }
+
+    override func stopLoading() {}
 }
